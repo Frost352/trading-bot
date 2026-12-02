@@ -3,10 +3,11 @@ import json
 import os
 import urllib.request
 from dotenv import load_dotenv
+import pandas as pd
 import yfinance as yf
 from strategies.sma_crossover import sma
 from strategies.rsi_strategy import rsi
-from strategies.bollinger_strategy import bollinger_upper, bollinger_lower
+from strategies.bollinger_strategy import bollinger_lower
 
 load_dotenv()
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
@@ -15,14 +16,14 @@ KONTO_DATEI = "paper_account.json"
 JOURNAL_DATEI = "trade_journal.csv"
 
 STARTKAPITAL = 10_000.0
-TRAILING_SL = 0.025     # 2,5 % Trailing Stop
-COMMISSION = 0.0002     # 0,02 % Gebühr pro Order
+TRAILING_SL = 0.025       # 2,5 % Trailing Stop
+COMMISSION = 0.0002       # 0,02 % Gebühr pro Order
+REBALANCING_TAGE = 90     # Quartalsweises Rebalancing auf 50/30/20
 
-# Kapitalaufteilung auf die drei Strategien (Summe = 1.0)
 GEWICHTUNG = {
-    "SMA Crossover": 0.50,    # 5.000 $ für den Haupt-Trendfolger
-    "RSI Strategie": 0.30,    # 3.000 $ für Rücksetzer im Aufwärtstrend
-    "Bollinger Bands": 0.20,  # 2.000 $ für Kanal-Ausbrüche / Rebounds
+    "SMA Crossover": 0.50,    # 50 % Haupt-Trendfolger
+    "RSI Strategie": 0.30,    # 30 % Rücksetzer im Aufwärtstrend
+    "Bollinger Bands": 0.20,  # 20 % Kanal-Rebounds
 }
 
 
@@ -35,7 +36,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "GoldMultiBot/1.0",
+            "User-Agent": "GoldMultiBot/1.2",
         },
     )
     try:
@@ -48,6 +49,7 @@ def sende_discord(nachricht: str):
 def neues_portfolio() -> dict:
     return {
         "startkapital": STARTKAPITAL,
+        "letztes_rebalancing": None,
         "buckets": {
             name: {
                 "cash": round(STARTKAPITAL * anteil, 2),
@@ -63,8 +65,8 @@ def lade_konto() -> dict:
     if os.path.exists(KONTO_DATEI):
         with open(KONTO_DATEI, "r", encoding="utf-8") as f:
             daten = json.load(f)
-        # Automatische Umstellung von Einzel-Konto auf Multi-Strategie-Töpfe
         if "buckets" in daten:
+            daten.setdefault("letztes_rebalancing", None)
             return daten
     return neues_portfolio()
 
@@ -94,24 +96,66 @@ daten = daten_1h.resample("4h").agg({
     "Low": "min",
     "Close": "last",
     "Volume": "sum",
-}).dropna()
+}).dropna().sort_index()
 
 close = daten["Close"]
 sma_20 = sma(close, 20)
 sma_50 = sma(close, 50)
 sma_100 = sma(close, 100)
 rsi_14 = rsi(close, 14)
-bb_up = bollinger_upper(close, 20, 1.5)
 bb_low = bollinger_lower(close, 20, 1.5)
 
 aktueller_kurs = float(close.iloc[-1])
 aktuelles_low = float(daten["Low"].iloc[-1])
-zeitstempel = str(daten.index[-1])
+zeit = daten.index[-1]
+zeitstempel = str(zeit)
 
-# 2. Signale je Strategie auswerten
+# 2. Externe Makro-Daten abrufen: US-Dollar-Index (DXY < 50-Tage-SMA)
+dxy_raw = yf.Ticker("DX-Y.NYB").history(period="120d", interval="1d")["Close"].dropna()
+dxy_makro_ok = True
+dxy_info = "Daten nicht verfügbar (Filter neutral)"
+
+if len(dxy_raw) > 50:
+    dxy_raw.index = dxy_raw.index.tz_localize(None)
+    dxy_raw = dxy_raw.sort_index()
+    # Nur bereits abgeschlossene Handelstage nutzen (identisch zum Backtest)
+    dxy_abgeschlossen = dxy_raw[dxy_raw.index.date < zeit.date()]
+    if len(dxy_abgeschlossen) < 50:
+        dxy_abgeschlossen = dxy_raw
+
+    dxy_kurs = float(dxy_abgeschlossen.iloc[-1])
+    dxy_sma50 = float(dxy_abgeschlossen.rolling(50).mean().iloc[-1])
+    dxy_makro_ok = dxy_kurs < dxy_sma50
+    dxy_status_text = (
+        "RÜCKENWIND für Gold (Käufe aktiv)"
+        if dxy_makro_ok
+        else "GEGENWIND (Starker USD – neue Käufe pausiert)"
+    )
+    dxy_info = f"{dxy_kurs:.2f} vs. SMA50 {dxy_sma50:.2f} → {dxy_status_text}"
+
+konto = lade_konto()
+meldungen = []
+
+# 3. Quartals-Rebalancing prüfen (wenn alle Töpfe in Cash sind und >= 90 Tage vergangen sind)
+if konto["letztes_rebalancing"] is None:
+    konto["letztes_rebalancing"] = zeitstempel
+else:
+    letztes_rebal_dt = pd.Timestamp(konto["letztes_rebalancing"])
+    alle_in_cash = all(b["position"] is None for b in konto["buckets"].values())
+    if alle_in_cash and (zeit - letztes_rebal_dt).days >= REBALANCING_TAGE:
+        gesamt_cash = sum(b["cash"] for b in konto["buckets"].values())
+        for name, anteil in GEWICHTUNG.items():
+            konto["buckets"][name]["cash"] = round(gesamt_cash * anteil, 2)
+        konto["letztes_rebalancing"] = zeitstempel
+        meldungen.append(
+            f"**[PORTFOLIO REBALANCING 50/30/20]** | {zeitstempel}\n"
+            f"• Gesamtkapital (**{gesamt_cash:.2f} $**) wieder exakt auf alle drei Strategien verteilt."
+        )
+
+# 4. Signale je Strategie auswerten (inklusive US-Dollar-Makrofilter für Käufe)
 signale = {
     "SMA Crossover": {
-        "kauf": sma_20.iloc[-2] <= sma_50.iloc[-2] and sma_20.iloc[-1] > sma_50.iloc[-1],
+        "kauf": sma_20.iloc[-2] <= sma_50.iloc[-2] and sma_20.iloc[-1] > sma_50.iloc[-1] and dxy_makro_ok,
         "verkauf": sma_20.iloc[-2] >= sma_50.iloc[-2] and sma_20.iloc[-1] < sma_50.iloc[-1],
         "info": (
             "Aufwärtstrend läuft – warte auf nächste Kreuzung"
@@ -120,24 +164,26 @@ signale = {
         ),
     },
     "RSI Strategie": {
-        "kauf": aktueller_kurs > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 40 and rsi_14.iloc[-1] > 40,
+        "kauf": aktueller_kurs > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 40 and rsi_14.iloc[-1] > 40 and dxy_makro_ok,
         "verkauf": rsi_14.iloc[-2] >= 75 and rsi_14.iloc[-1] < 75,
         "info": f"RSI={rsi_14.iloc[-1]:.1f} | Trend={'UP' if aktueller_kurs > sma_100.iloc[-1] else 'DOWN'}",
     },
     "Bollinger Bands": {
-        "kauf": aktueller_kurs > sma_100.iloc[-1] and close.iloc[-2] <= bb_low.iloc[-2] and aktueller_kurs > bb_low.iloc[-1],
+        "kauf": (
+            aktueller_kurs > sma_100.iloc[-1]
+            and close.iloc[-2] <= bb_low.iloc[-2]
+            and aktueller_kurs > bb_low.iloc[-1]
+            and dxy_makro_ok
+        ),
         "verkauf": aktueller_kurs < sma_100.iloc[-1],
         "info": f"Unteres Band (1.5 SD): {bb_low.iloc[-1]:.1f} $",
     },
 }
-konto = lade_konto()
-meldungen = []
 
-# 3. Jeden Strategie-Topf unabhängig verwalten
+# 5. Jeden Strategie-Topf unabhängig verwalten
 for name, bucket in konto["buckets"].items():
     sig = signale[name]
 
-    # Offene Position prüfen (Trailing Stop oder Verkaufssignal)
     if bucket["position"] is not None:
         pos = bucket["position"]
         stop_ausgeloest = aktuelles_low <= pos["trailing_sl"]
@@ -176,7 +222,6 @@ for name, bucket in konto["buckets"].items():
             if neuer_sl > pos["trailing_sl"]:
                 pos["trailing_sl"] = neuer_sl
 
-    # Keine Position -> Einstieg prüfen
     elif sig["kauf"] and bucket["cash"] > 0:
         investiert = bucket["cash"]
         units = (investiert * (1 - COMMISSION)) / aktueller_kurs
@@ -199,9 +244,13 @@ for name, bucket in konto["buckets"].items():
 
 speichere_konto(konto)
 
-# 4. Multi-Strategie-Dashboard im Terminal ausgeben
+# 6. Multi-Strategie-Dashboard im Terminal ausgeben
+tage_seit_rebal = (zeit - pd.Timestamp(konto["letztes_rebalancing"])).days
+naechstes_rebal = max(0, REBALANCING_TAGE - tage_seit_rebal)
+
 print(f"\n=== Multi-Strategie Gold Portfolio | Stand: {zeitstempel} ===")
-print(f"Aktueller Goldkurs: {aktueller_kurs:.2f} $\n")
+print(f"Aktueller Goldkurs:     {aktueller_kurs:.2f} $ | Nächstes Rebalancing in: {naechstes_rebal} Tagen")
+print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
 gesamt_wert = 0.0
 for name, bucket in konto["buckets"].items():
@@ -212,14 +261,15 @@ for name, bucket in konto["buckets"].items():
         status = f"INVESTIERT (SL: {pos['trailing_sl']:.2f} $ | {pnl:+.2f} $)"
     else:
         wert = bucket["cash"]
-        status = f"CASH ({signale[name]['info']})"
+        hinweis = signale[name]["info"] if dxy_makro_ok else "Pausiert durch US-Dollar-Filter"
+        status = f"CASH ({hinweis})"
 
     gesamt_wert += wert
     print(f"• {name:<16} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
 
 gesamt_pnl = gesamt_wert - konto["startkapital"]
 gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100
-print("-" * 82)
+print("-" * 86)
 print(f"GESAMTWERT PORTFOLIO: {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
 
 if meldungen:
