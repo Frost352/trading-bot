@@ -10,8 +10,7 @@ def sma(values, n):
 class GoldSmaCross(Strategy):
     fast_window = 20
     slow_window = 50
-    stop_loss = 0.03    # 3 % maximaler Verlust pro Trade
-    take_profit = 0.06  # 6 % Gewinnziel pro Trade
+    trailing_sl = 0.04  # Stop-Loss zieht 4 % unter dem Höchstkurs nach
 
     def init(self):
         self.sma_fast = self.I(sma, self.data.Close, self.fast_window)
@@ -20,12 +19,18 @@ class GoldSmaCross(Strategy):
     def next(self):
         price = self.data.Close[-1]
 
+        # Laufenden Stop-Loss nachziehen, wenn der Kurs steigt
+        for trade in self.trades:
+            neuer_sl = price * (1 - self.trailing_sl)
+            if trade.sl is None or neuer_sl > trade.sl:
+                trade.sl = neuer_sl
+
+        # Einstieg bei Aufwärtskreuzung
         if crossover(self.sma_fast, self.sma_slow):
             if not self.position:
-                sl_price = price * (1 - self.stop_loss)
-                tp_price = price * (1 + self.take_profit)
-                self.buy(sl=sl_price, tp=tp_price)
+                self.buy(sl=price * (1 - self.trailing_sl))
 
+        # Ausstieg bei Abwärtskreuzung
         elif crossover(self.sma_slow, self.sma_fast):
             if self.position:
                 self.position.close()
