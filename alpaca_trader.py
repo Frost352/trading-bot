@@ -1,5 +1,6 @@
 import csv
 import json
+import math
 import os
 import time
 import urllib.error
@@ -17,33 +18,52 @@ ALPACA_KEY = os.getenv("ALPACA_API_KEY")
 ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY")
 
 TRADING_URL = "https://paper-api.alpaca.markets/v2"
-DATA_URL = "https://data.alpaca.markets/v2"
+STOCK_DATA_URL = "https://data.alpaca.markets/v2"
+CRYPTO_DATA_URL = "https://data.alpaca.markets/v1beta3/crypto/us"
 
-SYMBOL = "GLD"             # SPDR Gold Shares ETF (bildet Goldpreis 1:1 ab)
 KONTO_DATEI = "alpaca_account.json"
 JOURNAL_DATEI = "alpaca_journal.csv"
 
-STARTKAPITAL = 10_000.0    # Virtuelles Bot-Budget innerhalb eures Alpaca-Demokontos
+STARTKAPITAL = 30_000.0    # 30.000 $ Bot-Budget innerhalb eures 100.000 $ Alpaca-Demokontos
 TRAILING_SL = 0.025        # 2,5 % Trailing Stop
-REBALANCING_TAGE = 90      # Quartalsweises Rebalancing auf 50/30/20
+REBALANCING_TAGE = 90      # Quartalsweises Rebalancing
 
-GEWICHTUNG = {
-    "SMA Crossover": 0.50,    # 50 % Haupt-Trendfolger
-    "RSI Strategie": 0.30,    # 30 % Rücksetzer im Aufwärtstrend
-    "Bollinger Bands": 0.20,  # 20 % Kanal-Rebounds
+ASSETS = {
+    "GLD": {"yf_ticker": "GC=F" if False else "GLD", "anteil": 0.30, "dxy_filter": True, "is_crypto": False},
+    "SLV": {"yf_ticker": "SLV", "anteil": 0.20, "dxy_filter": True, "is_crypto": False},
+    "QQQM": {"yf_ticker": "QQQM", "anteil": 0.25, "dxy_filter": False, "is_crypto": False},
+    "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.25, "dxy_filter": False, "is_crypto": True},
 }
+
+STRATEGIE_GEWICHTUNG = {
+    "Fast EMA (9/21)": 0.50,
+    "RSI Momentum": 0.30,
+    "Bollinger Rebound": 0.20,
+}
+
+
+def ema(values, n: int) -> pd.Series:
+    return pd.Series(values).ewm(span=n, adjust=False).mean()
+
+
+def ziel_gewichtung() -> dict[str, float]:
+    gewichte = {}
+    for symbol, asset_cfg in ASSETS.items():
+        for strat_name, strat_anteil in STRATEGIE_GEWICHTUNG.items():
+            gewichte[f"{symbol} | {strat_name}"] = asset_cfg["anteil"] * strat_anteil
+    return gewichte
 
 
 def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -> dict:
     if not ALPACA_KEY or not ALPACA_SECRET:
-        raise RuntimeError("ALPACA_API_KEY oder ALPACA_SECRET_KEY fehlt in der .env-Datei!")
+        raise RuntimeError("ALPACA_API_KEY oder ALPACA_SECRET_KEY fehlt in den Umgebungsvariablen!")
 
     headers = {
         "APCA-API-KEY-ID": ALPACA_KEY,
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "GoldAlpacaBot/2.0",
+        "User-Agent": "MultiAsset247Bot/4.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -57,19 +77,31 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         raise RuntimeError(f"Alpaca API Fehler ({e.code}): {fehler_text}") from e
 
 
-def hole_live_kurs_gld(fallback_kurs: float) -> tuple[float, str]:
+def hole_live_kurs(symbol: str, is_crypto: bool, fallback_kurs: float) -> tuple[float, str]:
     try:
-        daten = alpaca_request(f"{DATA_URL}/stocks/{SYMBOL}/trades/latest?feed=iex")
+        if is_crypto:
+            daten = alpaca_request(f"{CRYPTO_DATA_URL}/latest/trades?symbols={symbol}")
+            preis = float(daten["trades"][symbol]["p"])
+            return preis, "Alpaca Crypto 24/7"
+        daten = alpaca_request(f"{STOCK_DATA_URL}/stocks/{symbol}/trades/latest?feed=iex")
         preis = float(daten["trade"]["p"])
-        zeit = daten["trade"].get("t", "Live")
-        return preis, f"Alpaca Echtzeit ({zeit})"
+        return preis, "Alpaca Live"
     except Exception:
-        return fallback_kurs, "Yahoo Fallback (1h-Close)"
+        return fallback_kurs, "Yahoo 1h-Close"
 
 
-def platziere_market_order(side: str, anzahl: int) -> tuple[float, int]:
+def hole_verfuegbare_crypto_menge(symbol: str) -> float:
+    try:
+        asset_code = symbol.replace("/", "")
+        pos_info = alpaca_request(f"{TRADING_URL}/positions/{asset_code}")
+        return float(pos_info.get("qty_available", pos_info.get("qty", 0.0)))
+    except Exception:
+        return 0.0
+
+
+def platziere_etf_market_order(symbol: str, side: str, anzahl: int) -> tuple[float, int]:
     order_daten = {
-        "symbol": SYMBOL,
+        "symbol": symbol,
         "qty": str(anzahl),
         "side": side,
         "type": "market",
@@ -87,9 +119,38 @@ def platziere_market_order(side: str, anzahl: int) -> tuple[float, int]:
     return 0.0, 0
 
 
-def platziere_server_trailing_stop(anzahl: int, trail_anteil: float) -> tuple[str, float]:
+def platziere_crypto_market_order(
+    symbol: str, side: str, betrag_usd: float | None = None, qty: float | None = None
+) -> tuple[float, float]:
+    order_daten: dict = {
+        "symbol": symbol,
+        "side": side,
+        "type": "market",
+        "time_in_force": "gtc",
+    }
+    if side == "buy" and betrag_usd is not None:
+        order_daten["notional"] = f"{betrag_usd:.2f}"
+    elif side == "sell" and qty is not None:
+        saubere_qty = math.floor(qty * 1_000_000) / 1_000_000
+        order_daten["qty"] = f"{saubere_qty:.6f}"
+    else:
+        raise ValueError("Ungültige Crypto-Order-Parameter.")
+
+    order = alpaca_request(f"{TRADING_URL}/orders", method="POST", payload=order_daten)
+    order_id = order["id"]
+
+    for _ in range(8):
+        time.sleep(0.5)
+        status_info = alpaca_request(f"{TRADING_URL}/orders/{order_id}")
+        if status_info.get("status") == "filled":
+            return float(status_info["filled_avg_price"]), float(status_info["filled_qty"])
+
+    return 0.0, 0.0
+
+
+def platziere_server_trailing_stop(symbol: str, anzahl: int, trail_anteil: float) -> tuple[str, float]:
     order_daten = {
-        "symbol": SYMBOL,
+        "symbol": symbol,
         "qty": str(anzahl),
         "side": "sell",
         "type": "trailing_stop",
@@ -120,7 +181,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "GoldAlpacaBot/2.0",
+            "User-Agent": "MultiAsset247Bot/4.0",
         },
     )
     try:
@@ -135,21 +196,22 @@ def neues_portfolio() -> dict:
         "startkapital": STARTKAPITAL,
         "letztes_rebalancing": None,
         "buckets": {
-            name: {
+            key: {
                 "cash": round(STARTKAPITAL * anteil, 2),
                 "position": None,
                 "trades": 0,
             }
-            for name, anteil in GEWICHTUNG.items()
+            for key, anteil in ziel_gewichtung().items()
         },
     }
 
 
 def lade_konto() -> dict:
+    erwartete_keys = set(ziel_gewichtung().keys())
     if os.path.exists(KONTO_DATEI):
         with open(KONTO_DATEI, "r", encoding="utf-8") as f:
             daten = json.load(f)
-        if "buckets" in daten:
+        if "buckets" in daten and set(daten["buckets"].keys()) == erwartete_keys:
             daten.setdefault("letztes_rebalancing", None)
             return daten
     return neues_portfolio()
@@ -172,43 +234,20 @@ def logge_trade(eintrag: dict):
 # 1. Alpaca-Verbindung, Kontostand & US-Börsenzeiten prüfen
 broker_account = alpaca_request(f"{TRADING_URL}/account")
 clock = alpaca_request(f"{TRADING_URL}/clock")
-markt_offen = bool(clock.get("is_open", False))
+us_markt_offen = bool(clock.get("is_open", False))
 broker_cash = float(broker_account.get("cash", 0.0))
 broker_equity = float(broker_account.get("equity", 0.0))
 
-# 2. Historische 4h-Kerzen für GLD abrufen
-ticker = yf.Ticker(SYMBOL)
-daten_1h = ticker.history(period="120d", interval="1h").dropna()
-daten_1h.index = daten_1h.index.tz_localize(None)
-
-daten = daten_1h.resample("4h").agg({
-    "Open": "first",
-    "High": "max",
-    "Low": "min",
-    "Close": "last",
-    "Volume": "sum",
-}).dropna().sort_index()
-
-close = daten["Close"]
-sma_20 = sma(close, 20)
-sma_50 = sma(close, 50)
-sma_100 = sma(close, 100)
-rsi_14 = rsi(close, 14)
-bb_low = bollinger_lower(close, 20, 1.5)
-
-aktueller_kurs, kurs_quelle = hole_live_kurs_gld(float(close.iloc[-1]))
-zeit = daten.index[-1]
-zeitstempel = str(zeit)
-
-# 3. Makro-Daten: US-Dollar-Index (DXY < 50-Tage-SMA)
+# 2. Makro-Daten: US-Dollar-Index (DXY < 50-Tage-SMA) für Edelmetalle (GLD & SLV)
 dxy_raw = yf.Ticker("DX-Y.NYB").history(period="120d", interval="1d")["Close"].dropna()
 dxy_makro_ok = True
 dxy_info = "Neutral"
+heute_datum = pd.Timestamp.now(tz="America/New_York").date()
 
 if len(dxy_raw) > 50:
     dxy_raw.index = dxy_raw.index.tz_localize(None)
     dxy_raw = dxy_raw.sort_index()
-    dxy_abgeschlossen = dxy_raw[dxy_raw.index.date < zeit.date()]
+    dxy_abgeschlossen = dxy_raw[dxy_raw.index.date < heute_datum]
     if len(dxy_abgeschlossen) < 50:
         dxy_abgeschlossen = dxy_raw
 
@@ -216,68 +255,173 @@ if len(dxy_raw) > 50:
     dxy_sma50 = float(dxy_abgeschlossen.rolling(50).mean().iloc[-1])
     dxy_makro_ok = dxy_kurs < dxy_sma50
     dxy_info = (
-        f"{dxy_kurs:.2f} < SMA50 {dxy_sma50:.2f} (Rückenwind – Käufe aktiv)"
+        f"{dxy_kurs:.2f} < SMA50 {dxy_sma50:.2f} (Rückenwind – Gold/Silber aktiv)"
         if dxy_makro_ok
-        else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Käufe pausiert)"
+        else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Nasdaq & BTC aktiv)"
     )
+
+# 3. Marktdaten & schnelle Signale für alle 4 Assets (GLD, SLV, QQQM, BTC/USD) berechnen
+markt_daten = {}
+signale = {}
+neuester_zeitstempel = str(pd.Timestamp.now())
+
+for symbol, asset_cfg in ASSETS.items():
+    daten_1h = yf.Ticker(asset_cfg["yf_ticker"]).history(period="120d", interval="1h").dropna()
+    daten_1h.index = daten_1h.index.tz_localize(None)
+    daten = daten_1h.resample("4h").agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    }).dropna().sort_index()
+
+    close = daten["Close"]
+    ema_9 = ema(close, 9)
+    ema_21 = ema(close, 21)
+    sma_100 = sma(close, 100)
+    rsi_14 = rsi(close, 14)
+    bb_low = bollinger_lower(close, 20, 1.5)
+
+    live_kurs, quelle = hole_live_kurs(symbol, asset_cfg["is_crypto"], float(close.iloc[-1]))
+    kerzen_zeit = str(daten.index[-1])
+    neuester_zeitstempel = kerzen_zeit
+
+    markt_daten[symbol] = {
+        "kurs": live_kurs,
+        "quelle": quelle,
+        "zeit": kerzen_zeit,
+        "is_crypto": asset_cfg["is_crypto"],
+    }
+
+    makro_ok = dxy_makro_ok if asset_cfg["dxy_filter"] else True
+
+    ema_kreuz_kauf = ema_9.iloc[-2] <= ema_21.iloc[-2] and ema_9.iloc[-1] > ema_21.iloc[-1]
+    ema_pullback_kauf = (
+        live_kurs > sma_100.iloc[-1]
+        and ema_9.iloc[-1] > ema_21.iloc[-1]
+        and close.iloc[-2] <= ema_21.iloc[-2]
+        and live_kurs > ema_21.iloc[-1]
+    )
+
+    signale[f"{symbol} | Fast EMA (9/21)"] = {
+        "symbol": symbol,
+        "is_crypto": asset_cfg["is_crypto"],
+        "makro_ok": makro_ok,
+        "kauf": (ema_kreuz_kauf or ema_pullback_kauf) and makro_ok,
+        "verkauf": ema_9.iloc[-2] >= ema_21.iloc[-2] and ema_9.iloc[-1] < ema_21.iloc[-1],
+        "info": (
+            f"Aufwärtstrend (EMA9 {ema_9.iloc[-1]:.2f} > EMA21 {ema_21.iloc[-1]:.2f})"
+            if ema_9.iloc[-1] > ema_21.iloc[-1]
+            else f"Abwärtstrend (EMA9 {ema_9.iloc[-1]:.2f} < EMA21 {ema_21.iloc[-1]:.2f})"
+        ),
+    }
+
+    signale[f"{symbol} | RSI Momentum"] = {
+        "symbol": symbol,
+        "is_crypto": asset_cfg["is_crypto"],
+        "makro_ok": makro_ok,
+        "kauf": live_kurs > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 42 and rsi_14.iloc[-1] > 42 and makro_ok,
+        "verkauf": rsi_14.iloc[-2] >= 75 and rsi_14.iloc[-1] < 75,
+        "info": f"RSI={rsi_14.iloc[-1]:.1f} | Trend={'UP' if live_kurs > sma_100.iloc[-1] else 'DOWN'}",
+    }
+
+    signale[f"{symbol} | Bollinger Rebound"] = {
+        "symbol": symbol,
+        "is_crypto": asset_cfg["is_crypto"],
+        "makro_ok": makro_ok,
+        "kauf": (
+            live_kurs > sma_100.iloc[-1]
+            and close.iloc[-2] <= bb_low.iloc[-2]
+            and live_kurs > bb_low.iloc[-1]
+            and makro_ok
+        ),
+        "verkauf": live_kurs < sma_100.iloc[-1],
+        "info": f"Unteres Band: {bb_low.iloc[-1]:.2f} $",
+    }
 
 konto = lade_konto()
 meldungen = []
+jetzt_dt = pd.Timestamp.now()
 
 # 4. Quartals-Rebalancing (90d)
 if konto["letztes_rebalancing"] is None:
-    konto["letztes_rebalancing"] = zeitstempel
+    konto["letztes_rebalancing"] = str(jetzt_dt)
 else:
     letztes_rebal_dt = pd.Timestamp(konto["letztes_rebalancing"])
     alle_in_cash = all(b["position"] is None for b in konto["buckets"].values())
-    if alle_in_cash and (zeit - letztes_rebal_dt).days >= REBALANCING_TAGE:
+    if alle_in_cash and (jetzt_dt - letztes_rebal_dt).days >= REBALANCING_TAGE:
         gesamt_cash = sum(b["cash"] for b in konto["buckets"].values())
-        for name, anteil in GEWICHTUNG.items():
-            konto["buckets"][name]["cash"] = round(gesamt_cash * anteil, 2)
-        konto["letztes_rebalancing"] = zeitstempel
+        for key, anteil in ziel_gewichtung().items():
+            konto["buckets"][key]["cash"] = round(gesamt_cash * anteil, 2)
+        konto["letztes_rebalancing"] = str(jetzt_dt)
         meldungen.append(
-            f"**[ALPACA REBALANCING 50/30/20]** | {zeitstempel}\n"
-            f"• Bot-Budget (**{gesamt_cash:.2f} $**) wieder auf 50/30/20 verteilt."
+            f"**[24/7 PORTFOLIO REBALANCING]**\n"
+            f"• Gesamtbudget (**{gesamt_cash:.2f} $**) wieder exakt auf alle 12 Töpfe verteilt."
         )
 
-# 5. Signale je Strategie berechnen
-signale = {
-    "SMA Crossover": {
-        "kauf": sma_20.iloc[-2] <= sma_50.iloc[-2] and sma_20.iloc[-1] > sma_50.iloc[-1] and dxy_makro_ok,
-        "verkauf": sma_20.iloc[-2] >= sma_50.iloc[-2] and sma_20.iloc[-1] < sma_50.iloc[-1],
-        "info": (
-            "Aufwärtstrend läuft – warte auf nächste Kreuzung"
-            if sma_20.iloc[-1] > sma_50.iloc[-1]
-            else "Abwärtstrend – warte auf SMA20 > SMA50"
-        ),
-    },
-    "RSI Strategie": {
-        "kauf": aktueller_kurs > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 40 and rsi_14.iloc[-1] > 40 and dxy_makro_ok,
-        "verkauf": rsi_14.iloc[-2] >= 75 and rsi_14.iloc[-1] < 75,
-        "info": f"RSI={rsi_14.iloc[-1]:.1f} | Trend={'UP' if aktueller_kurs > sma_100.iloc[-1] else 'DOWN'}",
-    },
-    "Bollinger Bands": {
-        "kauf": (
-            aktueller_kurs > sma_100.iloc[-1]
-            and close.iloc[-2] <= bb_low.iloc[-2]
-            and aktueller_kurs > bb_low.iloc[-1]
-            and dxy_makro_ok
-        ),
-        "verkauf": aktueller_kurs < sma_100.iloc[-1],
-        "info": f"Unteres Band (1.5 SD): {bb_low.iloc[-1]:.2f} $",
-    },
-}
-
-# 6. Töpfe verwalten & serverseitige Alpaca-Orders synchronisieren
-for name, bucket in konto["buckets"].items():
-    sig = signale[name]
+# 5. Alle 12 Strategie-Töpfe verwalten & Orders ausführen
+for key, bucket in konto["buckets"].items():
+    sig = signale[key]
+    symbol = sig["symbol"]
+    is_crypto = sig["is_crypto"]
+    handel_erlaubt = True if is_crypto else us_markt_offen
+    aktueller_kurs = markt_daten[symbol]["kurs"]
+    zeitstempel = markt_daten[symbol]["zeit"]
 
     if bucket["position"] is not None:
         pos = bucket["position"]
+
+        # --- KRYPTO-VERWALTUNG (24/7 mit lokalem Trailing-Stop-Tracking) ---
+        if is_crypto:
+            stop_ausgeloest = aktueller_kurs <= pos["trailing_sl"]
+
+            if stop_ausgeloest or sig["verkauf"]:
+                grund = "2,5 % Trailing Stop" if stop_ausgeloest else f"{key} Verkaufssignal"
+                verfuegbar = hole_verfuegbare_crypto_menge(symbol)
+                verkaufs_qty = min(float(pos["units"]), verfuegbar) if verfuegbar > 0 else float(pos["units"])
+
+                fill_kurs, fill_qty = platziere_crypto_market_order(symbol, "sell", qty=verkaufs_qty)
+                exit_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
+                verkaufte_anteile = fill_qty if fill_qty > 0 else verkaufs_qty
+
+                erloes = verkaufte_anteile * exit_kurs
+                gewinn_usd = erloes - pos["investiert_usd"]
+                gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
+
+                bucket["cash"] = round(bucket["cash"] + erloes, 2)
+                bucket["position"] = None
+                bucket["trades"] += 1
+
+                logge_trade({
+                    "Strategie": key,
+                    "Symbol": symbol,
+                    "Einstieg_Zeit": pos["entry_time"],
+                    "Ausstieg_Zeit": zeitstempel,
+                    "Einstieg_Kurs": round(pos["entry_price"], 2),
+                    "Ausstieg_Kurs": round(exit_kurs, 2),
+                    "Anteile": round(verkaufte_anteile, 6),
+                    "Grund": grund,
+                    "Gewinn_USD": round(gewinn_usd, 2),
+                    "Gewinn_Pct": round(gewinn_pct, 2),
+                    "Topf_Neu": bucket["cash"],
+                })
+
+                meldungen.append(
+                    f"**[VERKAUF {symbol} | {key}]**\n"
+                    f"• Grund: **{grund}** | Fill-Kurs: **{exit_kurs:.2f} $**\n"
+                    f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
+                )
+            else:
+                neuer_sl = round(aktueller_kurs * (1 - TRAILING_SL), 2)
+                if neuer_sl > pos["trailing_sl"]:
+                    pos["trailing_sl"] = neuer_sl
+            continue
+
+        # --- ETF-VERWALTUNG (GLD, SLV, QQQM mit serverseitigem GTC Trailing Stop) ---
         sl_order_id = pos.get("sl_order_id")
         sl_status_info = alpaca_request(f"{TRADING_URL}/orders/{sl_order_id}") if sl_order_id else {}
 
-        # Fall A: Serverseitiger Trailing Stop wurde von Alpaca bereits ausgelöst
         if sl_status_info.get("status") == "filled":
             exit_kurs = float(sl_status_info["filled_avg_price"])
             verkaufte_anteile = int(float(sl_status_info["filled_qty"]))
@@ -292,8 +436,8 @@ for name, bucket in konto["buckets"].items():
             bucket["trades"] += 1
 
             logge_trade({
-                "Strategie": name,
-                "Symbol": SYMBOL,
+                "Strategie": key,
+                "Symbol": symbol,
                 "Einstieg_Zeit": pos["entry_time"],
                 "Ausstieg_Zeit": exit_zeit,
                 "Einstieg_Kurs": round(pos["entry_price"], 2),
@@ -306,28 +450,22 @@ for name, bucket in konto["buckets"].items():
             })
 
             meldungen.append(
-                f"**[ALPACA STOP-LOSS AUSGEFÜHRT | {name}]**\n"
-                f"• Fill-Kurs: **{exit_kurs:.2f} $** ({verkaufte_anteile} Stk {SYMBOL})\n"
+                f"**[STOP-LOSS AUSGEFÜHRT | {key}]**\n"
+                f"• Fill-Kurs: **{exit_kurs:.2f} $** ({verkaufte_anteile} Stk {symbol})\n"
                 f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
             )
             continue
 
-        # Aktuellen Server-Stop-Preis in der lokalen Übersicht nachführen
         if sl_status_info.get("stop_price"):
             pos["trailing_sl"] = round(float(sl_status_info["stop_price"]), 2)
 
-        # Fall B: Strategie-Ausstiegssignal -> Server-Stop stornieren & regulär verkaufen
-        if sig["verkauf"]:
-            if not markt_offen:
-                print(f"Hinweis [{name}]: Verkaufssignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
-                continue
-
+        if sig["verkauf"] and handel_erlaubt:
             if sl_order_id:
                 storno_info = storniere_server_stop(sl_order_id)
                 if storno_info.get("status") == "filled":
                     continue
 
-            fill_kurs, fill_qty = platziere_market_order("sell", anzahl=int(pos["units"]))
+            fill_kurs, fill_qty = platziere_etf_market_order(symbol, "sell", anzahl=int(pos["units"]))
             exit_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
             verkaufte_anteile = fill_qty if fill_qty > 0 else int(pos["units"])
 
@@ -340,93 +478,124 @@ for name, bucket in konto["buckets"].items():
             bucket["trades"] += 1
 
             logge_trade({
-                "Strategie": name,
-                "Symbol": SYMBOL,
+                "Strategie": key,
+                "Symbol": symbol,
                 "Einstieg_Zeit": pos["entry_time"],
                 "Ausstieg_Zeit": zeitstempel,
                 "Einstieg_Kurs": round(pos["entry_price"], 2),
                 "Ausstieg_Kurs": round(exit_kurs, 2),
                 "Anteile": verkaufte_anteile,
-                "Grund": f"{name} Verkaufssignal",
+                "Grund": f"{key} Verkaufssignal",
                 "Gewinn_USD": round(gewinn_usd, 2),
                 "Gewinn_Pct": round(gewinn_pct, 2),
                 "Topf_Neu": bucket["cash"],
             })
 
             meldungen.append(
-                f"**[ALPACA VERKAUF {SYMBOL} | {name}]**\n"
-                f"• Grund: **{name} Verkaufssignal** | Fill-Kurs: **{exit_kurs:.2f} $**\n"
-                f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
+                f"**[VERKAUF {symbol} | {key}]**\n"
+                f"• Fill-Kurs: **{exit_kurs:.2f} $** | Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**\n"
+                f"• Topf neu: **{bucket['cash']:.2f} $**"
             )
 
-    # Fall C: Kaufsignal -> Ganze GLD-Anteile kaufen & serverseitigen 2,5 % Trailing Stop setzen
-    elif sig["kauf"] and bucket["cash"] >= aktueller_kurs:
-        if not markt_offen:
-            print(f"Hinweis [{name}]: Kaufsignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
+    # --- KAUFSIGNAL (24/7 für BTC/USD | US-Handelszeit für GLD, SLV, QQQM) ---
+    elif sig["kauf"] and bucket["cash"] >= 10.0:
+        if not handel_erlaubt:
+            print(f"Hinweis [{key}]: Kaufsignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
             continue
 
-        # 0,5 % Puffer gegen minimale Kursbewegungen bis zur Market-Ausführung
-        anzahl_aktien = int((bucket["cash"] * 0.995) // aktueller_kurs)
-        if anzahl_aktien < 1:
-            continue
+        if is_crypto:
+            investiert = round(bucket["cash"] * 0.995, 2)
+            fill_kurs, fill_qty = platziere_crypto_market_order(symbol, "buy", betrag_usd=investiert)
+            entry_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
+            gekaufte_anteile = fill_qty if fill_qty > 0 else (investiert / entry_kurs)
+            sl_kurs = round(entry_kurs * (1 - TRAILING_SL), 2)
 
-        fill_kurs, fill_qty = platziere_market_order("buy", anzahl=anzahl_aktien)
-        entry_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
-        gekaufte_anteile = fill_qty if fill_qty > 0 else anzahl_aktien
-        investiert = round(gekaufte_anteile * entry_kurs, 2)
+            bucket["cash"] = round(bucket["cash"] - investiert, 2)
+            bucket["position"] = {
+                "entry_time": zeitstempel,
+                "entry_price": round(entry_kurs, 2),
+                "units": round(gekaufte_anteile, 6),
+                "investiert_usd": investiert,
+                "trailing_sl": sl_kurs,
+            }
 
-        sl_order_id, server_sl_preis = platziere_server_trailing_stop(gekaufte_anteile, TRAILING_SL)
-        sl_kurs = round(server_sl_preis if server_sl_preis > 0 else entry_kurs * (1 - TRAILING_SL), 2)
+            meldungen.append(
+                f"**[24/7 KAUF {symbol} | {key}]**\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** | **{gekaufte_anteile:.5f} BTC** (Einsatz: {investiert:.2f} $)\n"
+                f"• 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
+            )
+        else:
+            if bucket["cash"] < aktueller_kurs:
+                continue
+            anzahl_aktien = int((bucket["cash"] * 0.995) // aktueller_kurs)
+            if anzahl_aktien < 1:
+                continue
 
-        bucket["cash"] = round(bucket["cash"] - investiert, 2)
-        bucket["position"] = {
-            "entry_time": zeitstempel,
-            "entry_price": round(entry_kurs, 2),
-            "units": gekaufte_anteile,
-            "investiert_usd": investiert,
-            "trailing_sl": sl_kurs,
-            "sl_order_id": sl_order_id,
-        }
+            fill_kurs, fill_qty = platziere_etf_market_order(symbol, "buy", anzahl=anzahl_aktien)
+            entry_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
+            gekaufte_anteile = fill_qty if fill_qty > 0 else anzahl_aktien
+            investiert = round(gekaufte_anteile * entry_kurs, 2)
 
-        meldungen.append(
-            f"**[ALPACA KAUF {SYMBOL} | {name}]**\n"
-            f"• Fill-Kurs: **{entry_kurs:.2f} $** | **{gekaufte_anteile} Anteile** (Einsatz: {investiert:.2f} $)\n"
-            f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
-        )
+            sl_order_id, server_sl_preis = platziere_server_trailing_stop(symbol, gekaufte_anteile, TRAILING_SL)
+            sl_kurs = round(server_sl_preis if server_sl_preis > 0 else entry_kurs * (1 - TRAILING_SL), 2)
+
+            bucket["cash"] = round(bucket["cash"] - investiert, 2)
+            bucket["position"] = {
+                "entry_time": zeitstempel,
+                "entry_price": round(entry_kurs, 2),
+                "units": gekaufte_anteile,
+                "investiert_usd": investiert,
+                "trailing_sl": sl_kurs,
+                "sl_order_id": sl_order_id,
+            }
+
+            meldungen.append(
+                f"**[KAUF {symbol} | {key}]**\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $)\n"
+                f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
+            )
 
 speichere_konto(konto)
 
-# 7. Live-Dashboard im Terminal ausgeben
-markt_text = "OFFEN (Orders & Server-Stops aktiv)" if markt_offen else "GESCHLOSSEN (US-Börse: 15:30–22:00 MEZ)"
-print(f"\n=== Alpaca Live-Paper-Trader ({SYMBOL}) | Kerze: {zeitstempel} ===")
+# 6. Multi-Asset 24/7 Dashboard im Terminal ausgeben
+markt_text = "US-BÖRSE OFFEN + BTC 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/USD 24/7 AKTIV"
+kurse_text = " | ".join(
+    f"{sym}: {info['kurs']:.2f} $ [{info['quelle']}]" for sym, info in markt_daten.items()
+)
+
+print(f"\n=== 24/7 Multi-Asset Alpaca Trader (GLD / SLV / QQQM / BTC) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
-print(f"US-Börsenstatus:        {markt_text}")
-print(f"Aktueller Kurs ({SYMBOL}):   {aktueller_kurs:.2f} $ [{kurs_quelle}]")
+print(f"Handelsstatus:          {markt_text}")
+print(f"Live-Kurse:             {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
 gesamt_wert = 0.0
-for name, bucket in konto["buckets"].items():
+for key, bucket in konto["buckets"].items():
+    sig = signale[key]
+    aktueller_kurs = markt_daten[sig["symbol"]]["kurs"]
+
     if bucket["position"] is not None:
         pos = bucket["position"]
         positions_wert = pos["units"] * aktueller_kurs
         wert = positions_wert + bucket["cash"]
         pnl = positions_wert - pos["investiert_usd"]
+        einheit = "BTC" if sig["is_crypto"] else "Stk"
         status = (
-            f"INVESTIERT ({pos['units']} Stk | Server-SL: {pos['trailing_sl']:.2f} $ "
-            f"| Rest-Cash: {bucket['cash']:.2f} $ | {pnl:+.2f} $)"
+            f"INVESTIERT ({pos['units']} {einheit} | SL: {pos['trailing_sl']:.2f} $ "
+            f"| Rest: {bucket['cash']:.2f} $ | {pnl:+.2f} $)"
         )
     else:
         wert = bucket["cash"]
-        hinweis = signale[name]["info"] if dxy_makro_ok else "Pausiert durch US-Dollar-Filter"
+        hinweis = sig["info"] if sig["makro_ok"] else "Pausiert (DXY-Filter)"
         status = f"CASH ({hinweis})"
 
     gesamt_wert += wert
-    print(f"• {name:<16} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
+    print(f"• {key:<27} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
 
 gesamt_pnl = gesamt_wert - konto["startkapital"]
 gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100
-print("-" * 92)
-print(f"BOT-PORTFOLIO GESAMT:   {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
+print("-" * 108)
+print(f"24/7 PORTFOLIO GESAMT:      {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
 
 if meldungen:
     komplette_nachricht = "\n\n".join(meldungen)

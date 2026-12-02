@@ -4,7 +4,7 @@ import sys
 import time
 import pandas as pd
 
-INTERVALL_MINUTEN = 15
+INTERVALL_MINUTEN = 5
 TRADER_SKRIPT = "alpaca_trader.py"
 
 
