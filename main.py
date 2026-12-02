@@ -19,5 +19,5 @@ bt = Backtest(
 ergebnis = bt.run()
 print(ergebnis)
 
-# 4. Interaktiven Chart im Browser öffnen
-bt.plot()
+# 4. Interaktiven Chart speichern und im Browser öffnen
+bt.plot(filename="gold_chart.html", open_browser=True)
