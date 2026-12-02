@@ -3,7 +3,7 @@ import yfinance as yf
 from backtesting import Backtest
 from strategies.sma_crossover import GoldSmaCross
 from strategies.rsi_strategy import GoldRsiStrategy
-
+from strategies.bollinger_strategy import GoldBollingerStrategy
 pd.set_option("display.max_columns", None)
 pd.set_option("display.width", 1000)
 
@@ -24,6 +24,7 @@ daten = daten_1h.resample("4h").agg({
 strategien = {
     "SMA Crossover (4h)": GoldSmaCross,
     "RSI Strategie (4h)": GoldRsiStrategy,
+    "Bollinger Bands (4h)": GoldBollingerStrategy,
 }
 
 vergleich = []

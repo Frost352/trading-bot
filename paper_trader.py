@@ -5,6 +5,8 @@ import urllib.request
 from dotenv import load_dotenv
 import yfinance as yf
 from strategies.sma_crossover import sma
+from strategies.rsi_strategy import rsi
+from strategies.bollinger_strategy import bollinger_upper, bollinger_lower
 
 load_dotenv()
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
@@ -13,8 +15,15 @@ KONTO_DATEI = "paper_account.json"
 JOURNAL_DATEI = "trade_journal.csv"
 
 STARTKAPITAL = 10_000.0
-TRAILING_SL = 0.025     # 2,5 % Trailing Stop (wie im 4h-Backtest)
+TRAILING_SL = 0.025     # 2,5 % Trailing Stop
 COMMISSION = 0.0002     # 0,02 % Gebühr pro Order
+
+# Kapitalaufteilung auf die drei Strategien (Summe = 1.0)
+GEWICHTUNG = {
+    "SMA Crossover": 0.50,    # 5.000 $ für den Haupt-Trendfolger
+    "RSI Strategie": 0.30,    # 3.000 $ für Rücksetzer im Aufwärtstrend
+    "Bollinger Bands": 0.20,  # 2.000 $ für Kanal-Ausbrüche / Rebounds
+}
 
 
 def sende_discord(nachricht: str):
@@ -26,7 +35,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "GoldPaperBot/1.0",
+            "User-Agent": "GoldMultiBot/1.0",
         },
     )
     try:
@@ -36,15 +45,28 @@ def sende_discord(nachricht: str):
         print(f"Discord-Hinweis: {e}")
 
 
+def neues_portfolio() -> dict:
+    return {
+        "startkapital": STARTKAPITAL,
+        "buckets": {
+            name: {
+                "cash": round(STARTKAPITAL * anteil, 2),
+                "position": None,
+                "trades": 0,
+            }
+            for name, anteil in GEWICHTUNG.items()
+        },
+    }
+
+
 def lade_konto() -> dict:
     if os.path.exists(KONTO_DATEI):
         with open(KONTO_DATEI, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {
-        "cash": STARTKAPITAL,
-        "position": None,
-        "abgeschlossene_trades": 0,
-    }
+            daten = json.load(f)
+        # Automatische Umstellung von Einzel-Konto auf Multi-Strategie-Töpfe
+        if "buckets" in daten:
+            return daten
+    return neues_portfolio()
 
 
 def speichere_konto(konto: dict):
@@ -77,104 +99,130 @@ daten = daten_1h.resample("4h").agg({
 close = daten["Close"]
 sma_20 = sma(close, 20)
 sma_50 = sma(close, 50)
+sma_100 = sma(close, 100)
+rsi_14 = rsi(close, 14)
+bb_up = bollinger_upper(close, 20, 1.5)
+bb_low = bollinger_lower(close, 20, 1.5)
 
 aktueller_kurs = float(close.iloc[-1])
 aktuelles_low = float(daten["Low"].iloc[-1])
 zeitstempel = str(daten.index[-1])
 
+# 2. Signale je Strategie auswerten
+signale = {
+    "SMA Crossover": {
+        "kauf": sma_20.iloc[-2] <= sma_50.iloc[-2] and sma_20.iloc[-1] > sma_50.iloc[-1],
+        "verkauf": sma_20.iloc[-2] >= sma_50.iloc[-2] and sma_20.iloc[-1] < sma_50.iloc[-1],
+        "info": (
+            "Aufwärtstrend läuft – warte auf nächste Kreuzung"
+            if sma_20.iloc[-1] > sma_50.iloc[-1]
+            else "Abwärtstrend – warte auf SMA20 > SMA50"
+        ),
+    },
+    "RSI Strategie": {
+        "kauf": aktueller_kurs > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 40 and rsi_14.iloc[-1] > 40,
+        "verkauf": rsi_14.iloc[-2] >= 75 and rsi_14.iloc[-1] < 75,
+        "info": f"RSI={rsi_14.iloc[-1]:.1f} | Trend={'UP' if aktueller_kurs > sma_100.iloc[-1] else 'DOWN'}",
+    },
+    "Bollinger Bands": {
+        "kauf": aktueller_kurs > sma_100.iloc[-1] and close.iloc[-2] <= bb_low.iloc[-2] and aktueller_kurs > bb_low.iloc[-1],
+        "verkauf": aktueller_kurs < sma_100.iloc[-1],
+        "info": f"Unteres Band (1.5 SD): {bb_low.iloc[-1]:.1f} $",
+    },
+}
 konto = lade_konto()
-aktion_meldung = None
+meldungen = []
 
-# 2. Fall A: Wir haben bereits eine offene Gold-Position -> Ausstieg oder Trailing Stop prüfen
-if konto["position"] is not None:
-    pos = konto["position"]
-    abwaertskreuzung = sma_20.iloc[-2] >= sma_50.iloc[-2] and sma_20.iloc[-1] < sma_50.iloc[-1]
-    stop_ausgeloest = aktuelles_low <= pos["trailing_sl"]
+# 3. Jeden Strategie-Topf unabhängig verwalten
+for name, bucket in konto["buckets"].items():
+    sig = signale[name]
 
-    if stop_ausgeloest or abwaertskreuzung:
-        exit_kurs = pos["trailing_sl"] if stop_ausgeloest else aktueller_kurs
-        grund = "2,5 % Trailing Stop" if stop_ausgeloest else "SMA 20/50 Abwärtskreuzung"
+    # Offene Position prüfen (Trailing Stop oder Verkaufssignal)
+    if bucket["position"] is not None:
+        pos = bucket["position"]
+        stop_ausgeloest = aktuelles_low <= pos["trailing_sl"]
 
-        brutto_erloes = pos["units"] * exit_kurs
-        netto_erloes = brutto_erloes * (1 - COMMISSION)
-        gewinn_usd = netto_erloes - pos["investiert_usd"]
-        gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
+        if stop_ausgeloest or sig["verkauf"]:
+            exit_kurs = pos["trailing_sl"] if stop_ausgeloest else aktueller_kurs
+            grund = "2,5 % Trailing Stop" if stop_ausgeloest else f"{name} Verkaufssignal"
 
-        konto["cash"] = round(netto_erloes, 2)
-        konto["position"] = None
-        konto["abgeschlossene_trades"] += 1
+            netto_erloes = (pos["units"] * exit_kurs) * (1 - COMMISSION)
+            gewinn_usd = netto_erloes - pos["investiert_usd"]
+            gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
 
-        logge_trade({
-            "Einstieg_Zeit": pos["entry_time"],
-            "Ausstieg_Zeit": zeitstempel,
-            "Einstieg_Kurs": round(pos["entry_price"], 2),
-            "Ausstieg_Kurs": round(exit_kurs, 2),
-            "Grund": grund,
-            "Gewinn_USD": round(gewinn_usd, 2),
-            "Gewinn_Pct": round(gewinn_pct, 2),
-            "Kontostand_Neu": konto["cash"],
-        })
+            bucket["cash"] = round(netto_erloes, 2)
+            bucket["position"] = None
+            bucket["trades"] += 1
 
-        aktion_meldung = (
-            f"**PAPER-VERKAUF Gold (GC=F)** | {zeitstempel}\n"
-            f"• Grund: **{grund}**\n"
-            f"• Einstieg: {pos['entry_price']:.2f} $ → Ausstieg: **{exit_kurs:.2f} $**\n"
-            f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**\n"
-            f"• Neuer Kontostand: **{konto['cash']:.2f} $**"
-        )
-    else:
-        # Position bleibt offen -> Trailing Stop nachziehen, falls Gold gestiegen ist
-        neuer_sl = aktueller_kurs * (1 - TRAILING_SL)
-        if neuer_sl > pos["trailing_sl"]:
-            pos["trailing_sl"] = round(neuer_sl, 2)
-        if aktueller_kurs > pos["peak_price"]:
-            pos["peak_price"] = round(aktueller_kurs, 2)
+            logge_trade({
+                "Strategie": name,
+                "Einstieg_Zeit": pos["entry_time"],
+                "Ausstieg_Zeit": zeitstempel,
+                "Einstieg_Kurs": round(pos["entry_price"], 2),
+                "Ausstieg_Kurs": round(exit_kurs, 2),
+                "Grund": grund,
+                "Gewinn_USD": round(gewinn_usd, 2),
+                "Gewinn_Pct": round(gewinn_pct, 2),
+                "Topf_Neu": bucket["cash"],
+            })
 
-# 3. Fall B: Keine offene Position -> Auf neues Kaufsignal prüfen
-else:
-    aufwaertskreuzung = sma_20.iloc[-2] <= sma_50.iloc[-2] and sma_20.iloc[-1] > sma_50.iloc[-1]
-    if aufwaertskreuzung and konto["cash"] > 0:
-        investiert = konto["cash"]
-        netto_invest = investiert * (1 - COMMISSION)
-        units = netto_invest / aktueller_kurs
+            meldungen.append(
+                f"**[{name}] VERKAUF Gold** | {zeitstempel}\n"
+                f"• Grund: **{grund}** | Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**\n"
+                f"• Neuer Topf-Stand: **{bucket['cash']:.2f} $**"
+            )
+        else:
+            neuer_sl = round(aktueller_kurs * (1 - TRAILING_SL), 2)
+            if neuer_sl > pos["trailing_sl"]:
+                pos["trailing_sl"] = neuer_sl
+
+    # Keine Position -> Einstieg prüfen
+    elif sig["kauf"] and bucket["cash"] > 0:
+        investiert = bucket["cash"]
+        units = (investiert * (1 - COMMISSION)) / aktueller_kurs
         sl_kurs = round(aktueller_kurs * (1 - TRAILING_SL), 2)
 
-        konto["position"] = {
+        bucket["position"] = {
             "entry_time": zeitstempel,
             "entry_price": round(aktueller_kurs, 2),
             "units": units,
             "investiert_usd": investiert,
-            "peak_price": round(aktueller_kurs, 2),
             "trailing_sl": sl_kurs,
         }
-        konto["cash"] = 0.0
+        bucket["cash"] = 0.0
 
-        aktion_meldung = (
-            f"**PAPER-KAUF Gold (GC=F)** | {zeitstempel}\n"
-            f"• Einstiegskurs: **{aktueller_kurs:.2f} $**\n"
-            f"• Einsatz: **{investiert:.2f} $** ({units:.4f} oz)\n"
-            f"• Initialer 2,5 % Trailing Stop: **{sl_kurs:.2f} $**"
+        meldungen.append(
+            f"**[{name}] KAUF Gold** | {zeitstempel}\n"
+            f"• Kurs: **{aktueller_kurs:.2f} $** | Einsatz: **{investiert:.2f} $**\n"
+            f"• 2,5 % Trailing Stop: **{sl_kurs:.2f} $**"
         )
 
 speichere_konto(konto)
 
-# 4. Aktuelles Portfolio-Dashboard im Terminal ausgeben
-print(f"\n=== Gold Paper-Trading Dashboard | Stand: {zeitstempel} ===")
-print(f"Aktueller Goldkurs:   {aktueller_kurs:.2f} $ (SMA20: {sma_20.iloc[-1]:.2f} | SMA50: {sma_50.iloc[-1]:.2f})")
+# 4. Multi-Strategie-Dashboard im Terminal ausgeben
+print(f"\n=== Multi-Strategie Gold Portfolio | Stand: {zeitstempel} ===")
+print(f"Aktueller Goldkurs: {aktueller_kurs:.2f} $\n")
 
-if konto["position"] is not None:
-    pos = konto["position"]
-    aktueller_wert = pos["units"] * aktueller_kurs
-    offener_gewinn = aktueller_wert - pos["investiert_usd"]
-    offener_gewinn_pct = (offener_gewinn / pos["investiert_usd"]) * 100
-    print(f"Status:               INVESTIERT seit {pos['entry_time']}")
-    print(f"Einstieg / Stop-Loss: {pos['entry_price']:.2f} $ / {pos['trailing_sl']:.2f} $")
-    print(f"Positionswert:        {aktueller_wert:.2f} $ ({offener_gewinn:+.2f} $ | {offener_gewinn_pct:+.2f} %)")
-else:
-    abstand_pct = ((sma_20.iloc[-1] - sma_50.iloc[-1]) / sma_50.iloc[-1]) * 100
-    print(f"Status:               IN CASH (Warte auf SMA20 > SMA50 Kreuzung | Abstand: {abstand_pct:+.2f} %)")
-    print(f"Kontostand (Cash):    {konto['cash']:.2f} $ | Abgeschlossene Trades: {konto['abgeschlossene_trades']}")
+gesamt_wert = 0.0
+for name, bucket in konto["buckets"].items():
+    if bucket["position"] is not None:
+        pos = bucket["position"]
+        wert = pos["units"] * aktueller_kurs
+        pnl = wert - pos["investiert_usd"]
+        status = f"INVESTIERT (SL: {pos['trailing_sl']:.2f} $ | {pnl:+.2f} $)"
+    else:
+        wert = bucket["cash"]
+        status = f"CASH ({signale[name]['info']})"
 
-if aktion_meldung:
-    print("\n" + aktion_meldung.replace("**", ""))
-    sende_discord(aktion_meldung)
+    gesamt_wert += wert
+    print(f"• {name:<16} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
+
+gesamt_pnl = gesamt_wert - konto["startkapital"]
+gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100
+print("-" * 82)
+print(f"GESAMTWERT PORTFOLIO: {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
+
+if meldungen:
+    komplette_nachricht = "\n\n".join(meldungen)
+    print("\n" + komplette_nachricht.replace("**", ""))
+    sende_discord(komplette_nachricht)
