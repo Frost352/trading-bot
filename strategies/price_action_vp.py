@@ -43,98 +43,61 @@ def berechne_volume_profile(
     return poc, val, vah
 
 
-def generiere_pa_vp_signale(daten_1h: pd.DataFrame, vp_lookback_1h: int = 120) -> pd.DataFrame:
+def generiere_pa_vp_signale(
+    daten_basis: pd.DataFrame, vp_lookback_bars: int = 120, timeframe: str = "4h"
+) -> pd.DataFrame:
     """
-    Erzeugt 4h-Kerzen inkl. intrabar Footprint-Delta, Cumulative Volume Delta (CVD),
+    Erzeugt 4h- oder 1h-Kerzen inkl. intrabar Footprint-Delta, Cumulative Volume Delta (CVD),
     rollierendem Volume Profile (POC/VAL/VAH), Liquidity Sweeps und Fair Value Gaps (FVG).
     """
-    df_1h = daten_1h.copy()
-    if df_1h.index.tz is not None:
-        df_1h.index = df_1h.index.tz_localize(None)
-    df_1h = df_1h.sort_index()
+    df_sub = daten_basis.copy()
+    if df_sub.index.tz is not None:
+        df_sub.index = df_sub.index.tz_localize(None)
+    df_sub = df_sub.sort_index()
 
     # Intrabar Kauf-/Verkaufsdruck-Proxy (-1 = reiner Verkaufsdruck, +1 = reiner Kaufdruck)
-    span = (df_1h["High"] - df_1h["Low"]).replace(0, np.nan)
-    close_pos = ((df_1h["Close"] - df_1h["Low"]) / span).fillna(0.5)
-    df_1h["Bar_Delta"] = (2.0 * close_pos - 1.0) * df_1h["Volume"]
+    span = (df_sub["High"] - df_sub["Low"]).replace(0, np.nan)
+    close_pos = ((df_sub["Close"] - df_sub["Low"]) / span).fillna(0.5)
+    df_sub["Bar_Delta"] = (2.0 * close_pos - 1.0) * df_sub["Volume"]
 
-    df_4h = df_1h.resample("4h").agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-        "Volume": "sum",
-        "Bar_Delta": "sum",
-    }).dropna().sort_index()
+    if timeframe == "1h":
+        df_tf = df_sub.copy()
+    else:
+        df_tf = df_sub.resample(timeframe).agg({
+            "Open": "first",
+            "High": "max",
+            "Low": "min",
+            "Close": "last",
+            "Volume": "sum",
+            "Bar_Delta": "sum",
+        }).dropna().sort_index()
 
-    df_4h.rename(columns={"Bar_Delta": "Delta"}, inplace=True)
-    df_4h["CVD"] = df_4h["Delta"].cumsum()
-    df_4h["Vol_MA20"] = df_4h["Volume"].rolling(20).mean()
-    df_4h["Rel_Vol"] = (df_4h["Volume"] / df_4h["Vol_MA20"].replace(0, np.nan)).fillna(1.0)
+    df_tf.rename(columns={"Bar_Delta": "Delta"}, inplace=True)
+    df_tf["CVD"] = df_tf["Delta"].cumsum()
+    df_tf["Vol_MA20"] = df_tf["Volume"].rolling(20).mean()
+    df_tf["Rel_Vol"] = (df_tf["Volume"] / df_tf["Vol_MA20"].replace(0, np.nan)).fillna(1.0)
 
-    # Swing-Zonen & Struktur-Trend (ohne Lookahead)
-    df_4h["Swing_Low"] = df_4h["Low"].rolling(12).min().shift(1)
-    df_4h["Swing_High"] = df_4h["High"].rolling(12).max().shift(1)
-    df_4h["Trend_Basis"] = df_4h["Close"].rolling(50).mean()
+    df_tf["Swing_Low"] = df_tf["Low"].rolling(12).min().shift(1)
+    df_tf["Swing_High"] = df_tf["High"].rolling(12).max().shift(1)
+    df_tf["Trend_Basis"] = df_tf["Close"].rolling(50).mean()
 
-    # Rollierendes Volume Profile (strikt auf abgeschlossenen 1h-Daten vor der aktuellen 4h-Kerze)
+    # Rollierendes Volume Profile (strikt auf abgeschlossenen Kerzen vor der aktuellen Kerze)
     pocs, vals, vahs = [], [], []
-    idx_1h = df_1h.index
-    for ts in df_4h.index:
-        pos = int(idx_1h.searchsorted(ts, side="left"))
+    idx_sub = df_sub.index
+    for ts in df_tf.index:
+        pos = int(idx_sub.searchsorted(ts, side="left"))
         if pos < 24:
             pocs.append(np.nan)
             vals.append(np.nan)
             vahs.append(np.nan)
         else:
-            start = max(0, pos - vp_lookback_1h)
-            poc, val, vah = berechne_volume_profile(df_1h.iloc[start:pos])
+            start = max(0, pos - vp_lookback_bars)
+            poc, val, vah = berechne_volume_profile(df_sub.iloc[start:pos])
             pocs.append(poc)
             vals.append(val)
             vahs.append(vah)
 
-    df_4h["POC"] = pocs
-    df_4h["VAL"] = vals
-    df_4h["VAH"] = vahs
-
-    # Hilfsgrößen für Kerzen-Anatomie (Rejection Wicks & FVG)
-    body = (df_4h["Close"] - df_4h["Open"]).abs()
-    lower_wick = df_4h[["Open", "Close"]].min(axis=1) - df_4h["Low"]
-    bullish_fvg = df_4h["Low"] > df_4h["High"].shift(2)
-
-    # 1. VP Value-Area Reclaim: Kurs fischt unter VAL und erobert VAL mit positivem Delta zurück
-    df_4h["VP_Kauf"] = (
-        (df_4h["Low"] <= df_4h["VAL"])
-        & (df_4h["Close"] > df_4h["VAL"])
-        & (df_4h["Delta"] > 0)
-        & (df_4h["Close"] > df_4h["Trend_Basis"] * 0.97)
-    )
-    df_4h["VP_Verkauf"] = (
-        ((df_4h["High"] >= df_4h["VAH"]) & (df_4h["Close"] < df_4h["VAH"]) & (df_4h["Delta"] < 0))
-        | (df_4h["Close"] < df_4h["Swing_Low"])
-    )
-
-    # 2. Liquidity Sweep + Absorption: Stop-Hunt unter Swing-Low + lange Lunte + Volumen-Absorption
-    df_4h["Sweep_Kauf"] = (
-        (df_4h["Low"] < df_4h["Swing_Low"])
-        & (df_4h["Close"] > df_4h["Swing_Low"])
-        & (lower_wick > body * 0.8)
-        & (df_4h["Delta"] > 0)
-        & (df_4h["Rel_Vol"] >= 1.1)
-    )
-    df_4h["Sweep_Verkauf"] = (
-        ((df_4h["High"] > df_4h["Swing_High"]) & (df_4h["Close"] < df_4h["Swing_High"]) & (df_4h["Delta"] < 0))
-        | (df_4h["Close"] < df_4h["Swing_Low"])
-    )
-
-    # 3. FVG + POC Breakout: Impuls-Lücke oder VAH-Ausbruch oberhalb des Point of Control
-    df_4h["FVG_Kauf"] = (
-        (df_4h["Close"] > df_4h["POC"])
-        & (df_4h["Close"] > df_4h["Trend_Basis"])
-        & (bullish_fvg | ((df_4h["Close"].shift(1) <= df_4h["VAH"].shift(1)) & (df_4h["Close"] > df_4h["VAH"])))
-        & (df_4h["Delta"] > 0)
-        & (df_4h["Rel_Vol"] >= 1.05)
-    )
-    df_4h["FVG_Verkauf"] = (df_4h["Close"] < df_4h["POC"]) & (df_4h["Delta"] < 0)
-
-    return df_4h
+    df_tf["POC"] = pocs
+    df_tf["VAL"] = vals
+    df_tf["VAH"] = vahs
+    return df_tf
