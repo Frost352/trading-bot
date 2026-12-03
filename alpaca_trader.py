@@ -30,6 +30,7 @@ JOURNAL_DATEI = "alpaca_journal.csv"
 STARTKAPITAL = 30_000.0    # 30.000 $ Bot-Budget innerhalb eures 100.000 $ Alpaca-Demokontos
 TRAILING_SL = 0.025        # 2,5 % Trailing Stop
 REBALANCING_TAGE = 90      # Quartalsweises Rebalancing
+ZIEL_ATR_PCT = 0.012       # 1,2 % Ziel-Volatilität für ATR-Positions-Sizing
 
 ASSETS = {
     "GLD": {"yf_ticker": "GLD", "anteil": 0.30, "dxy_filter": True, "is_crypto": False},
@@ -49,6 +50,17 @@ def ema(values, n: int) -> pd.Series:
     return pd.Series(values).ewm(span=n, adjust=False).mean()
 
 
+def berechne_atr_pct(df: pd.DataFrame, n: int = 14) -> float:
+    prev_close = df["Close"].shift(1)
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - prev_close).abs(),
+        (df["Low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    atr_serie = (tr.rolling(n).mean() / df["Close"]).fillna(ZIEL_ATR_PCT)
+    return float(atr_serie.iloc[-1])
+
+
 def ziel_gewichtung() -> dict[str, float]:
     gewichte = {}
     for symbol, asset_cfg in ASSETS.items():
@@ -66,7 +78,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "HybridVP247Bot/6.0",
+        "User-Agent": "HybridATR247Bot/7.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -184,7 +196,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "HybridVP247Bot/6.0",
+            "User-Agent": "HybridATR247Bot/7.0",
         },
     )
     try:
@@ -276,7 +288,7 @@ if len(dxy_raw) > 50:
         else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Nasdaq & BTC aktiv)"
     )
 
-# 3. Marktdaten, Hybrid-Signale & Volume Profile / Footprint-Delta berechnen
+# 3. Marktdaten, Hybrid-Signale, Volume Profile / Delta & ATR-Sizing berechnen
 markt_daten = {}
 signale = {}
 neuester_zeitstempel = str(pd.Timestamp.now())
@@ -291,6 +303,9 @@ for symbol, asset_cfg in ASSETS.items():
     sma_100 = sma(close, 100)
     rsi_14 = rsi(close, 14)
     bb_low = bollinger_lower(close, 20, 1.5)
+
+    atr_pct = berechne_atr_pct(daten)
+    size_faktor = min(1.0, max(0.35, ZIEL_ATR_PCT / atr_pct)) if atr_pct > 0 else 1.0
 
     live_kurs, quelle = hole_live_kurs(symbol, asset_cfg["is_crypto"], float(close.iloc[-1]))
     kerzen_zeit = str(daten.index[-1])
@@ -317,6 +332,8 @@ for symbol, asset_cfg in ASSETS.items():
         "zeit": kerzen_zeit,
         "is_crypto": asset_cfg["is_crypto"],
         "poc": poc_aktuell,
+        "atr_pct": atr_pct,
+        "size_faktor": size_faktor,
         "vp_delta_ok": vp_delta_ok,
         "vp_status": vp_status,
     }
@@ -390,7 +407,6 @@ for symbol, asset_cfg in ASSETS.items():
     ]
     lokale_qty = sum(float(b["position"]["units"]) for _, b in asset_buckets)
 
-    # Fall 1: Lokal noch als investiert geführt, aber auf Alpaca nicht mehr vorhanden
     if lokale_qty > 1e-6 and broker_qty <= 1e-6:
         for key, bucket in asset_buckets:
             pos = bucket["position"]
@@ -429,7 +445,6 @@ for symbol, asset_cfg in ASSETS.items():
                 f"• Position auf Alpaca geschlossen erkannt ({exit_kurs:.2f} $) | Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**"
             )
 
-    # Fall 2: Offene ETF-Position ohne aktive Server-Stop-Order -> sofort neu absichern
     elif not asset_cfg["is_crypto"] and broker_qty > 0:
         for key, bucket in asset_buckets:
             pos = bucket["position"]
@@ -602,16 +617,20 @@ for key, bucket in konto["buckets"].items():
                 f"• Topf neu: **{bucket['cash']:.2f} $**"
             )
 
-    # --- KAUFSIGNAL (Hybrid: Strategie + Volume Profile POC + positives Delta) ---
+    # --- KAUFSIGNAL (Hybrid + ATR-Volatilitäts-Sizing) ---
     elif sig["kauf"] and bucket["cash"] >= 10.0:
         if not handel_erlaubt:
             print(f"Hinweis [{key}]: Hybrid-Kaufsignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
             continue
 
         poc_info = markt_daten[symbol]["poc"]
+        size_faktor = markt_daten[symbol]["size_faktor"]
+        ziel_budget = bucket["cash"] * size_faktor * 0.995
 
         if is_crypto:
-            investiert = round(bucket["cash"] * 0.995, 2)
+            investiert = round(ziel_budget, 2)
+            if investiert < 10.0:
+                continue
             fill_kurs, fill_qty = platziere_crypto_market_order(symbol, "buy", betrag_usd=investiert)
             entry_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
             gekaufte_anteile = fill_qty if fill_qty > 0 else (investiert / entry_kurs)
@@ -628,13 +647,13 @@ for key, bucket in konto["buckets"].items():
 
             meldungen.append(
                 f"**[24/7 HYBRID KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile:.5f} BTC** (Einsatz: {investiert:.2f} $)\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile:.5f} BTC** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
                 f"• 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
         else:
-            if bucket["cash"] < aktueller_kurs:
+            if ziel_budget < aktueller_kurs:
                 continue
-            anzahl_aktien = int((bucket["cash"] * 0.995) // aktueller_kurs)
+            anzahl_aktien = int(ziel_budget // aktueller_kurs)
             if anzahl_aktien < 1:
                 continue
 
@@ -658,7 +677,7 @@ for key, bucket in konto["buckets"].items():
 
             meldungen.append(
                 f"**[HYBRID KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $)\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
                 f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
 
@@ -694,7 +713,9 @@ if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
             if signale[k]["symbol"] == sym
         )
         poc_tag = "> POC" if info["kurs"] > info["poc"] else "<= POC"
-        asset_zeilen.append(f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $) | Töpfe: **{sym_wert:.2f} $**")
+        asset_zeilen.append(
+            f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $ | ATR-Size {info['size_faktor'] * 100:.0f} %) | Töpfe: **{sym_wert:.2f} $**"
+        )
 
     meldungen.append(
         f"**[TAGESREPORT {heute_de_str} | 22:05 MEZ]**\n"
@@ -709,13 +730,14 @@ speichere_konto(konto)
 # 8. Multi-Asset 24/7 Hybrid-Dashboard im Terminal ausgeben
 markt_text = "US-BÖRSE OFFEN + BTC 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/USD 24/7 AKTIV"
 kurse_text = " | ".join(
-    f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $)" for sym, info in markt_daten.items()
+    f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $ | Size {info['size_faktor'] * 100:.0f} %)"
+    for sym, info in markt_daten.items()
 )
 
-print(f"\n=== 24/7 Hybrid Multi-Asset Trader (GLD / SLV / QQQM / BTC) | Stand: {neuester_zeitstempel} ===")
+print(f"\n=== 24/7 Hybrid + ATR Multi-Asset Trader (GLD / SLV / QQQM / BTC) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
 print(f"Handelsstatus:          {markt_text}")
-print(f"Live-Kurse & VP-POC:    {kurse_text}")
+print(f"Live-Kurse & ATR-Size:  {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
 for key, bucket in konto["buckets"].items():
