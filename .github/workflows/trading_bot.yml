@@ -2,9 +2,7 @@ name: Alpaca Trading Bot 24/7
 
 on:
   schedule:
-    # Läuft alle 15 Minuten (kürzestes zuverlässiges Cloud-Intervall bei GitHub)
     - cron: '*/15 * * * *'
-  # Ermöglicht jederzeit einen manuellen Test-Start per Klick auf GitHub
   workflow_dispatch:
 
 permissions:
@@ -24,7 +22,7 @@ jobs:
           python-version: '3.12'
 
       - name: Pakete installieren
-        run: pip install pandas yfinance python-dotenv
+        run: pip install pandas yfinance python-dotenv backtesting
 
       - name: Trading-Bot ausführen
         env:
