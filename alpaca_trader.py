@@ -11,6 +11,7 @@ import yfinance as yf
 from strategies.sma_crossover import sma
 from strategies.rsi_strategy import rsi
 from strategies.bollinger_strategy import bollinger_lower
+from strategies.price_action_vp import generiere_pa_vp_signale
 
 load_dotenv()
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
@@ -29,7 +30,7 @@ TRAILING_SL = 0.025        # 2,5 % Trailing Stop
 REBALANCING_TAGE = 90      # Quartalsweises Rebalancing
 
 ASSETS = {
-    "GLD": {"yf_ticker": "GC=F" if False else "GLD", "anteil": 0.30, "dxy_filter": True, "is_crypto": False},
+    "GLD": {"yf_ticker": "GLD", "anteil": 0.30, "dxy_filter": True, "is_crypto": False},
     "SLV": {"yf_ticker": "SLV", "anteil": 0.20, "dxy_filter": True, "is_crypto": False},
     "QQQM": {"yf_ticker": "QQQM", "anteil": 0.25, "dxy_filter": False, "is_crypto": False},
     "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.25, "dxy_filter": False, "is_crypto": True},
@@ -63,7 +64,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "MultiAsset247Bot/4.0",
+        "User-Agent": "HybridVP247Bot/5.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -181,7 +182,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "MultiAsset247Bot/4.0",
+            "User-Agent": "HybridVP247Bot/5.0",
         },
     )
     try:
@@ -260,21 +261,14 @@ if len(dxy_raw) > 50:
         else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Nasdaq & BTC aktiv)"
     )
 
-# 3. Marktdaten & schnelle Signale für alle 4 Assets (GLD, SLV, QQQM, BTC/USD) berechnen
+# 3. Marktdaten, Hybrid-Signale & Volume Profile / Footprint-Delta berechnen
 markt_daten = {}
 signale = {}
 neuester_zeitstempel = str(pd.Timestamp.now())
 
 for symbol, asset_cfg in ASSETS.items():
     daten_1h = yf.Ticker(asset_cfg["yf_ticker"]).history(period="120d", interval="1h").dropna()
-    daten_1h.index = daten_1h.index.tz_localize(None)
-    daten = daten_1h.resample("4h").agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-        "Volume": "sum",
-    }).dropna().sort_index()
+    daten = generiere_pa_vp_signale(daten_1h)
 
     close = daten["Close"]
     ema_9 = ema(close, 9)
@@ -287,11 +281,29 @@ for symbol, asset_cfg in ASSETS.items():
     kerzen_zeit = str(daten.index[-1])
     neuester_zeitstempel = kerzen_zeit
 
+    poc_val = daten["POC"].iloc[-1]
+    poc_aktuell = float(poc_val) if pd.notna(poc_val) else 0.0
+    delta_val = daten["Delta"].iloc[-1]
+    delta_aktuell = float(delta_val) if pd.notna(delta_val) else 0.0
+    vp_delta_ok = (live_kurs > poc_aktuell) and (delta_aktuell > 0)
+
+    if live_kurs <= poc_aktuell and delta_aktuell <= 0:
+        vp_status = f"VP/Delta blockiert (Kurs <= POC {poc_aktuell:.2f} $ & Delta -)"
+    elif live_kurs <= poc_aktuell:
+        vp_status = f"VP blockiert (Kurs <= POC {poc_aktuell:.2f} $)"
+    elif delta_aktuell <= 0:
+        vp_status = f"Delta blockiert (Verkaufsdruck < 0 | POC {poc_aktuell:.2f} $)"
+    else:
+        vp_status = f"VP+Delta OK (Kurs > POC {poc_aktuell:.2f} $ & Delta +)"
+
     markt_daten[symbol] = {
         "kurs": live_kurs,
         "quelle": quelle,
         "zeit": kerzen_zeit,
         "is_crypto": asset_cfg["is_crypto"],
+        "poc": poc_aktuell,
+        "vp_delta_ok": vp_delta_ok,
+        "vp_status": vp_status,
     }
 
     makro_ok = dxy_makro_ok if asset_cfg["dxy_filter"] else True
@@ -304,26 +316,34 @@ for symbol, asset_cfg in ASSETS.items():
         and live_kurs > ema_21.iloc[-1]
     )
 
+    ema_basis_info = (
+        f"EMA9 {ema_9.iloc[-1]:.2f} > EMA21 {ema_21.iloc[-1]:.2f}"
+        if ema_9.iloc[-1] > ema_21.iloc[-1]
+        else f"EMA9 {ema_9.iloc[-1]:.2f} < EMA21 {ema_21.iloc[-1]:.2f}"
+    )
+
     signale[f"{symbol} | Fast EMA (9/21)"] = {
         "symbol": symbol,
         "is_crypto": asset_cfg["is_crypto"],
         "makro_ok": makro_ok,
-        "kauf": (ema_kreuz_kauf or ema_pullback_kauf) and makro_ok,
+        "kauf": (ema_kreuz_kauf or ema_pullback_kauf) and makro_ok and vp_delta_ok,
         "verkauf": ema_9.iloc[-2] >= ema_21.iloc[-2] and ema_9.iloc[-1] < ema_21.iloc[-1],
-        "info": (
-            f"Aufwärtstrend (EMA9 {ema_9.iloc[-1]:.2f} > EMA21 {ema_21.iloc[-1]:.2f})"
-            if ema_9.iloc[-1] > ema_21.iloc[-1]
-            else f"Abwärtstrend (EMA9 {ema_9.iloc[-1]:.2f} < EMA21 {ema_21.iloc[-1]:.2f})"
-        ),
+        "info": f"{ema_basis_info} | {vp_status}",
     }
 
     signale[f"{symbol} | RSI Momentum"] = {
         "symbol": symbol,
         "is_crypto": asset_cfg["is_crypto"],
         "makro_ok": makro_ok,
-        "kauf": live_kurs > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 42 and rsi_14.iloc[-1] > 42 and makro_ok,
+        "kauf": (
+            live_kurs > sma_100.iloc[-1]
+            and rsi_14.iloc[-2] <= 42
+            and rsi_14.iloc[-1] > 42
+            and makro_ok
+            and vp_delta_ok
+        ),
         "verkauf": rsi_14.iloc[-2] >= 75 and rsi_14.iloc[-1] < 75,
-        "info": f"RSI={rsi_14.iloc[-1]:.1f} | Trend={'UP' if live_kurs > sma_100.iloc[-1] else 'DOWN'}",
+        "info": f"RSI={rsi_14.iloc[-1]:.1f} | {vp_status}",
     }
 
     signale[f"{symbol} | Bollinger Rebound"] = {
@@ -335,9 +355,10 @@ for symbol, asset_cfg in ASSETS.items():
             and close.iloc[-2] <= bb_low.iloc[-2]
             and live_kurs > bb_low.iloc[-1]
             and makro_ok
+            and vp_delta_ok
         ),
         "verkauf": live_kurs < sma_100.iloc[-1],
-        "info": f"Unteres Band: {bb_low.iloc[-1]:.2f} $",
+        "info": f"BB-Low: {bb_low.iloc[-1]:.2f} $ | {vp_status}",
     }
 
 konto = lade_konto()
@@ -356,7 +377,7 @@ else:
             konto["buckets"][key]["cash"] = round(gesamt_cash * anteil, 2)
         konto["letztes_rebalancing"] = str(jetzt_dt)
         meldungen.append(
-            f"**[24/7 PORTFOLIO REBALANCING]**\n"
+            f"**[24/7 HYBRID PORTFOLIO REBALANCING]**\n"
             f"• Gesamtbudget (**{gesamt_cash:.2f} $**) wieder exakt auf alle 12 Töpfe verteilt."
         )
 
@@ -497,11 +518,13 @@ for key, bucket in konto["buckets"].items():
                 f"• Topf neu: **{bucket['cash']:.2f} $**"
             )
 
-    # --- KAUFSIGNAL (24/7 für BTC/USD | US-Handelszeit für GLD, SLV, QQQM) ---
+    # --- KAUFSIGNAL (Hybrid: Strategie + Volume Profile POC + positives Delta) ---
     elif sig["kauf"] and bucket["cash"] >= 10.0:
         if not handel_erlaubt:
-            print(f"Hinweis [{key}]: Kaufsignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
+            print(f"Hinweis [{key}]: Hybrid-Kaufsignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
             continue
+
+        poc_info = markt_daten[symbol]["poc"]
 
         if is_crypto:
             investiert = round(bucket["cash"] * 0.995, 2)
@@ -520,8 +543,8 @@ for key, bucket in konto["buckets"].items():
             }
 
             meldungen.append(
-                f"**[24/7 KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** | **{gekaufte_anteile:.5f} BTC** (Einsatz: {investiert:.2f} $)\n"
+                f"**[24/7 HYBRID KAUF {symbol} | {key}]**\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile:.5f} BTC** (Einsatz: {investiert:.2f} $)\n"
                 f"• 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
         else:
@@ -550,23 +573,23 @@ for key, bucket in konto["buckets"].items():
             }
 
             meldungen.append(
-                f"**[KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $)\n"
+                f"**[HYBRID KAUF {symbol} | {key}]**\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $)\n"
                 f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
 
 speichere_konto(konto)
 
-# 6. Multi-Asset 24/7 Dashboard im Terminal ausgeben
+# 6. Multi-Asset 24/7 Hybrid-Dashboard im Terminal ausgeben
 markt_text = "US-BÖRSE OFFEN + BTC 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/USD 24/7 AKTIV"
 kurse_text = " | ".join(
-    f"{sym}: {info['kurs']:.2f} $ [{info['quelle']}]" for sym, info in markt_daten.items()
+    f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $)" for sym, info in markt_daten.items()
 )
 
-print(f"\n=== 24/7 Multi-Asset Alpaca Trader (GLD / SLV / QQQM / BTC) | Stand: {neuester_zeitstempel} ===")
+print(f"\n=== 24/7 Hybrid Multi-Asset Trader (GLD / SLV / QQQM / BTC) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
 print(f"Handelsstatus:          {markt_text}")
-print(f"Live-Kurse:             {kurse_text}")
+print(f"Live-Kurse & VP-POC:    {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
 gesamt_wert = 0.0
@@ -594,7 +617,7 @@ for key, bucket in konto["buckets"].items():
 
 gesamt_pnl = gesamt_wert - konto["startkapital"]
 gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100
-print("-" * 108)
+print("-" * 116)
 print(f"24/7 PORTFOLIO GESAMT:      {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
 
 if meldungen:

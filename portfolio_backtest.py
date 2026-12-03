@@ -6,159 +6,90 @@ from bokeh.plotting import figure, output_file, save
 from strategies.sma_crossover import sma
 from strategies.rsi_strategy import rsi
 from strategies.bollinger_strategy import bollinger_lower
+from strategies.price_action_vp import generiere_pa_vp_signale
 
 pd.set_option("display.max_columns", None)
 pd.set_option("display.width", 1000)
 
-STARTKAPITAL = 10_000.0
+STARTKAPITAL = 30_000.0
 TRAILING_SL = 0.025
 COMMISSION = 0.0002
-REBALANCING_TAGE = 90
 
-GEWICHTUNG = {
-    "SMA Crossover": 0.50,
-    "RSI Strategie": 0.30,
-    "Bollinger Bands": 0.20,
+ASSETS = {
+    "Gold (GC=F)": {"ticker": "GC=F", "anteil": 0.30, "dxy_filter": True},
+    "Silber (SI=F)": {"ticker": "SI=F", "anteil": 0.20, "dxy_filter": True},
+    "Nasdaq (NQ=F)": {"ticker": "NQ=F", "anteil": 0.25, "dxy_filter": False},
+    "Bitcoin (BTC-USD)": {"ticker": "BTC-USD", "anteil": 0.25, "dxy_filter": False},
+}
+
+GEWICHTUNG_INDIKATOREN = {
+    "Fast EMA (9/21)": 0.50,
+    "RSI Momentum": 0.30,
+    "Bollinger Rebound": 0.20,
+}
+
+GEWICHTUNG_PA_VP = {
+    "VP Value-Area Reclaim": 0.50,
+    "Liquidity Sweep + Absorption": 0.30,
+    "FVG + POC Breakout": 0.20,
 }
 
 
-def berechne_adx(high: pd.Series, low: pd.Series, close: pd.Series, n: int = 14) -> pd.Series:
-    up_move = high.diff()
-    down_move = -low.diff()
-    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
-    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
-
-    prev_close = close.shift(1)
-    tr = pd.concat(
-        [
-            high - low,
-            (high - prev_close).abs(),
-            (low - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-
-    atr = tr.ewm(alpha=1 / n, adjust=False).mean()
-    plus_di = 100 * (plus_dm.ewm(alpha=1 / n, adjust=False).mean() / atr)
-    minus_di = 100 * (minus_dm.ewm(alpha=1 / n, adjust=False).mean() / atr)
-    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di)).replace(
-        [float("inf"), -float("inf")], 0.0
-    ).fillna(0.0)
-    return dx.ewm(alpha=1 / n, adjust=False).mean()
+def ema(values, n: int) -> pd.Series:
+    return pd.Series(values).ewm(span=n, adjust=False).mean()
 
 
-# 1. Historische Gold-Daten (2 Jahre, 4h-Kerzen) laden
-ticker = yf.Ticker("GC=F")
-daten_1h = ticker.history(period="730d", interval="1h").dropna()
-daten_1h.index = daten_1h.index.tz_localize(None)
+def lade_1h_daten(symbol: str) -> pd.DataFrame:
+    df = yf.Ticker(symbol).history(period="730d", interval="1h").dropna()
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    return df.sort_index()
 
-daten = daten_1h.resample("4h").agg({
-    "Open": "first",
-    "High": "max",
-    "Low": "min",
-    "Close": "last",
-    "Volume": "sum",
-}).dropna().sort_index()
 
-# 2. Externe Makro-Daten laden: US-Dollar-Index (DXY)
+# US-Dollar-Makrofilter vorbereiten (ohne Lookahead)
 dxy_raw = yf.Ticker("DX-Y.NYB").history(period="800d", interval="1d")["Close"].dropna()
-if len(dxy_raw) > 50:
+if dxy_raw.index.tz is not None:
     dxy_raw.index = dxy_raw.index.tz_localize(None)
-    dxy_raw = dxy_raw.sort_index()
-    dxy_sma50 = dxy_raw.rolling(50).mean()
-    # True = Dollar liegt unter seinem 50-Tage-Trend (Rückenwind für Gold)
-    dxy_rueckenwind_daily = (dxy_raw < dxy_sma50).shift(1).fillna(True)
-    dxy_filter_4h = dxy_rueckenwind_daily.reindex(daten.index, method="ffill").fillna(True)
-else:
-    dxy_filter_4h = pd.Series(True, index=daten.index)
-
-# 3. Chart-Indikatoren inklusive ADX(14) berechnen
-close = daten["Close"]
-sma_20 = sma(close, 20)
-sma_50 = sma(close, 50)
-sma_100 = sma(close, 100)
-rsi_14 = rsi(close, 14)
-bb_low = bollinger_lower(close, 20, 1.5)
-adx_14 = berechne_adx(daten["High"], daten["Low"], close, 14)
+dxy_raw = dxy_raw.sort_index()
+dxy_rueckenwind_daily = (dxy_raw < dxy_raw.rolling(50).mean()).shift(1).fillna(True)
 
 
-def simuliere_mit_filtern(nutze_adx: bool, nutze_dxy: bool) -> tuple[pd.Series, int, int]:
+def simuliere_buckets(
+    df_4h: pd.DataFrame,
+    signale_je_strat: dict[str, tuple[pd.Series, pd.Series]],
+    budget: float,
+    gewichtung: dict[str, float],
+    nutze_dxy: bool,
+) -> tuple[pd.Series, int, int]:
+    dxy_4h = dxy_rueckenwind_daily.reindex(df_4h.index, method="ffill").fillna(True)
     buckets = {
-        name: {
-            "cash": STARTKAPITAL * anteil,
-            "position": None,
-            "trades": 0,
-            "wins": 0,
-        }
-        for name, anteil in GEWICHTUNG.items()
+        name: {"cash": budget * anteil, "position": None, "trades": 0, "wins": 0}
+        for name, anteil in gewichtung.items()
     }
 
-    zeitstempel_liste = []
-    gesamt_verlauf = []
-    letztes_rebalancing = daten.index[100]
+    zeiten, verlauf = [], []
+    close = df_4h["Close"]
+    low_s = df_4h["Low"]
 
-    for i in range(100, len(daten)):
+    for i in range(60, len(df_4h)):
         kurs = float(close.iloc[i])
-        low = float(daten["Low"].iloc[i])
-        zeit = daten.index[i]
+        low = float(low_s.iloc[i])
+        makro_ok = bool(dxy_4h.iloc[i]) if nutze_dxy else True
 
-        # Quartals-Rebalancing (90d)
-        if (zeit - letztes_rebalancing).days >= REBALANCING_TAGE:
-            if all(b["position"] is None for b in buckets.values()):
-                gesamt_cash = sum(b["cash"] for b in buckets.values())
-                for name, anteil in GEWICHTUNG.items():
-                    buckets[name]["cash"] = gesamt_cash * anteil
-                letztes_rebalancing = zeit
-
-        # Zusatz-Filter prüfen
-        makro_ok = bool(dxy_filter_4h.iloc[i]) if nutze_dxy else True
-        trend_stark_ok = (adx_14.iloc[i] > 20) if nutze_adx else True
-
-        signale = {
-            "SMA Crossover": {
-                "kauf": (
-                    sma_20.iloc[i - 1] <= sma_50.iloc[i - 1]
-                    and sma_20.iloc[i] > sma_50.iloc[i]
-                    and trend_stark_ok
-                    and makro_ok
-                ),
-                "verkauf": sma_20.iloc[i - 1] >= sma_50.iloc[i - 1] and sma_20.iloc[i] < sma_50.iloc[i],
-            },
-            "RSI Strategie": {
-                "kauf": (
-                    kurs > sma_100.iloc[i]
-                    and rsi_14.iloc[i - 1] <= 40
-                    and rsi_14.iloc[i] > 40
-                    and makro_ok
-                ),
-                "verkauf": rsi_14.iloc[i - 1] >= 75 and rsi_14.iloc[i] < 75,
-            },
-            "Bollinger Bands": {
-                "kauf": (
-                    kurs > sma_100.iloc[i]
-                    and close.iloc[i - 1] <= bb_low.iloc[i - 1]
-                    and kurs > bb_low.iloc[i]
-                    and makro_ok
-                ),
-                "verkauf": kurs < sma_100.iloc[i],
-            },
-        }
-
-        bar_gesamt = 0.0
-
+        bar_wert = 0.0
         for name, bucket in buckets.items():
-            sig = signale[name]
+            kauf_s, verkauf_s = signale_je_strat[name]
+            kauf = bool(kauf_s.iloc[i]) and makro_ok
+            verkauf = bool(verkauf_s.iloc[i])
 
             if bucket["position"] is not None:
                 pos = bucket["position"]
-                stop_ausgeloest = low <= pos["trailing_sl"]
-
-                if stop_ausgeloest or sig["verkauf"]:
-                    exit_kurs = pos["trailing_sl"] if stop_ausgeloest else kurs
-                    netto_erloes = (pos["units"] * exit_kurs) * (1 - COMMISSION)
-                    gewinn = netto_erloes - pos["investiert"]
-
-                    bucket["cash"] += netto_erloes
+                stop_hit = low <= pos["trailing_sl"]
+                if stop_hit or verkauf:
+                    exit_kurs = pos["trailing_sl"] if stop_hit else kurs
+                    erloes = (pos["units"] * exit_kurs) * (1 - COMMISSION)
+                    gewinn = erloes - pos["investiert"]
+                    bucket["cash"] += erloes
                     bucket["trades"] += 1
                     if gewinn > 0:
                         bucket["wins"] += 1
@@ -167,8 +98,7 @@ def simuliere_mit_filtern(nutze_adx: bool, nutze_dxy: bool) -> tuple[pd.Series, 
                     neuer_sl = kurs * (1 - TRAILING_SL)
                     if neuer_sl > pos["trailing_sl"]:
                         pos["trailing_sl"] = neuer_sl
-
-            elif sig["kauf"] and bucket["cash"] > 0:
+            elif kauf and bucket["cash"] > 0:
                 investiert = bucket["cash"]
                 units = (investiert * (1 - COMMISSION)) / kurs
                 bucket["position"] = {
@@ -178,26 +108,33 @@ def simuliere_mit_filtern(nutze_adx: bool, nutze_dxy: bool) -> tuple[pd.Series, 
                 }
                 bucket["cash"] = 0.0
 
-            topf_wert = (
-                bucket["position"]["units"] * kurs if bucket["position"] is not None else bucket["cash"]
-            )
-            bar_gesamt += topf_wert
+            bar_wert += bucket["position"]["units"] * kurs if bucket["position"] is not None else bucket["cash"]
 
-        zeitstempel_liste.append(zeit)
-        gesamt_verlauf.append(bar_gesamt)
+        zeiten.append(df_4h.index[i])
+        verlauf.append(bar_wert)
 
-    gesamt_trades = sum(b["trades"] for b in buckets.values())
-    gesamt_wins = sum(b["wins"] for b in buckets.values())
-    return pd.Series(gesamt_verlauf, index=zeitstempel_liste), gesamt_trades, gesamt_wins
+    trades = sum(b["trades"] for b in buckets.values())
+    wins = sum(b["wins"] for b in buckets.values())
+    return pd.Series(verlauf, index=zeiten), trades, wins
 
 
-def berechne_kennzahlen(name: str, serie: pd.Series, trades: int, wins: int) -> dict:
+def baue_gesamtportfolio(asset_serien: dict[str, pd.Series]) -> pd.Series:
+    start_datum = max(s.index[0] for s in asset_serien.values())
+    master_index = sorted(t for t in set().union(*(s.index for s in asset_serien.values())) if t >= start_datum)
+    aligned = [
+        s.reindex(master_index).ffill().fillna(STARTKAPITAL * ASSETS[label]["anteil"])
+        for label, s in asset_serien.items()
+    ]
+    return pd.concat(aligned, axis=1).sum(axis=1)
+
+
+def kennzahlen(name: str, serie: pd.Series, trades: int, wins: int) -> dict:
     rendite = ((serie.iloc[-1] / serie.iloc[0]) - 1) * 100
     drawdown = (((serie - serie.cummax()) / serie.cummax()).min()) * 100
     calmar = rendite / abs(drawdown) if drawdown != 0 else 0.0
     win_rate = (wins / trades * 100) if trades > 0 else 0.0
     return {
-        "Konfiguration": name,
+        "System": name,
         "Endkapital [$]": round(serie.iloc[-1], 2),
         "Rendite [%]": round(rendite, 2),
         "Max. Verlust [%]": round(drawdown, 2),
@@ -207,40 +144,81 @@ def berechne_kennzahlen(name: str, serie: pd.Series, trades: int, wins: int) -> 
     }
 
 
-varianten = [
-    ("Basis (aktueller Stand + 90d Rebal.)", False, False),
-    ("+ ADX(14) Trendstärke-Filter (> 20)", True, False),
-    ("+ Makro US-Dollar-Filter (DXY < SMA50)", False, True),
-    ("+ Kombi: ADX-Filter & US-Dollar-Filter", True, True),
-]
+serien_a, serien_b, serien_c = {}, {}, {}
+trades_a = wins_a = trades_b = wins_b = trades_c = wins_c = 0
 
-auswertung = []
-kurven = {}
+for label, cfg in ASSETS.items():
+    df_1h = lade_1h_daten(cfg["ticker"])
+    df_pa = generiere_pa_vp_signale(df_1h)
+    budget = STARTKAPITAL * cfg["anteil"]
 
-for label, adx_an, dxy_an in varianten:
-    serie, trades, wins = simuliere_mit_filtern(adx_an, dxy_an)
-    kurven[label] = serie
-    auswertung.append(berechne_kennzahlen(label, serie, trades, wins))
+    c = df_pa["Close"]
+    e9, e21, s100 = ema(c, 9), ema(c, 21), sma(c, 100)
+    r14, bb_l = rsi(c, 14), bollinger_lower(c, 20, 1.5)
 
-tabelle = pd.DataFrame(auswertung)
-print("\n=== Fütterungs-Test: ADX-Trendfilter & US-Dollar-Makrodaten ===")
-print(tabelle.to_string(index=False))
+    # System A: Aktueller Live-Bot
+    sig_a = {
+        "Fast EMA (9/21)": (
+            ((e9.shift(1) <= e21.shift(1)) & (e9 > e21))
+            | ((c > s100) & (e9 > e21) & (c.shift(1) <= e21.shift(1)) & (c > e21)),
+            (e9.shift(1) >= e21.shift(1)) & (e9 < e21),
+        ),
+        "RSI Momentum": (
+            (c > s100) & (r14.shift(1) <= 42) & (r14 > 42),
+            (r14.shift(1) >= 75) & (r14 < 75),
+        ),
+        "Bollinger Rebound": (
+            (c > s100) & (c.shift(1) <= bb_l.shift(1)) & (c > bb_l),
+            c < s100,
+        ),
+    }
+
+    # System B: Rein Price Action + Volume Profile
+    sig_b = {
+        "VP Value-Area Reclaim": (df_pa["VP_Kauf"], df_pa["VP_Verkauf"]),
+        "Liquidity Sweep + Absorption": (df_pa["Sweep_Kauf"], df_pa["Sweep_Verkauf"]),
+        "FVG + POC Breakout": (df_pa["FVG_Kauf"], df_pa["FVG_Verkauf"]),
+    }
+
+    # System C: Hybrid (System-A-Signale + Volume Profile POC & positives Volumen-Delta)
+    vp_delta_ok = (c > df_pa["POC"].fillna(0)) & (df_pa["Delta"] > 0)
+    sig_c = {
+        strat: (kauf & vp_delta_ok, verkauf)
+        for strat, (kauf, verkauf) in sig_a.items()
+    }
+
+    sa, ta, wa = simuliere_buckets(df_pa, sig_a, budget, GEWICHTUNG_INDIKATOREN, cfg["dxy_filter"])
+    sb, tb, wb = simuliere_buckets(df_pa, sig_b, budget, GEWICHTUNG_PA_VP, cfg["dxy_filter"])
+    sc, tc, wc = simuliere_buckets(df_pa, sig_c, budget, GEWICHTUNG_INDIKATOREN, cfg["dxy_filter"])
+
+    serien_a[label], serien_b[label], serien_c[label] = sa, sb, sc
+    trades_a += ta
+    wins_a += wa
+    trades_b += tb
+    wins_b += wb
+    trades_c += tc
+    wins_c += wc
+
+ges_a = baue_gesamtportfolio(serien_a)
+ges_b = baue_gesamtportfolio(serien_b)
+ges_c = baue_gesamtportfolio(serien_c)
+
+vergleich = pd.DataFrame([
+    kennzahlen("A: Aktuell (Fast EMA + RSI + BB)", ges_a, trades_a, wins_a),
+    kennzahlen("B: Rein Price Action + VP + CVD", ges_b, trades_b, wins_b),
+    kennzahlen("C: Hybrid (System A + POC/Delta)", ges_c, trades_c, wins_c),
+])
+
+print("\n=== Finaler Strategie-Vergleich (2 Jahre | 4 Assets) ===")
+print(vergleich.to_string(index=False))
 
 chart_datei = "portfolio_equity.html"
-output_file(chart_datei, title="ADX & US-Dollar Filter Vergleich")
-
-p = figure(
-    title="Einfluss von ADX-Trendfilter & US-Dollar-Index auf das Gold-Portfolio",
-    x_axis_type="datetime",
-    width=1100,
-    height=500,
-)
-farben = ["#888888", "#1f77b4", "#ff7f0e", "#2ca02c"]
-for (label, serie), farbe in zip(kurven.items(), farben):
-    p.line(serie.index, serie, line_width=2.5, color=farbe, legend_label=label)
-
+output_file(chart_datei, title="Finaler Vergleich: Aktuell vs. PA/VP vs. Hybrid")
+p = figure(title="Kapitalentwicklung: System A vs. System B vs. Hybrid C", x_axis_type="datetime", width=1100, height=500)
+p.line(ges_a.index, ges_a, line_width=3, color="#1f77b4", legend_label="A: Aktuell (Live-Bot)")
+p.line(ges_b.index, ges_b, line_width=2, color="#999999", legend_label="B: Rein PA + VP")
+p.line(ges_c.index, ges_c, line_width=3, color="#2ca02c", legend_label="C: Hybrid (System A + POC/Delta)")
 p.legend.location = "top_left"
 p.yaxis.axis_label = "Kontostand ($)"
-
 save(p)
 webbrowser.open("file://" + os.path.abspath(chart_datei))
