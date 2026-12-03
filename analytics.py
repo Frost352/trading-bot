@@ -1,122 +1,122 @@
 import json
 import os
+import webbrowser
 import pandas as pd
+from bokeh.layouts import column
+from bokeh.plotting import figure, output_file, save
 
 pd.set_option("display.max_columns", None)
 pd.set_option("display.width", 1000)
 
-JOURNALE = {
-    "Alpaca Live-Paper-Journal": "alpaca_journal.csv",
-    "Lokales Paper-Journal": "trade_journal.csv",
-}
-ALPACA_KONTO_DATEI = "alpaca_account.json"
+KONTO_DATEI = "alpaca_account.json"
+JOURNAL_DATEI = "alpaca_journal.csv"
 
 
-def formatiere_dauer(td: pd.Timedelta) -> str:
-    if pd.isna(td):
-        return "-"
-    gesamt_stunden = td.total_seconds() / 3600
-    if gesamt_stunden < 24:
-        return f"{gesamt_stunden:.1f} Std."
-    tage = int(gesamt_stunden // 24)
-    rest_stunden = int(gesamt_stunden % 24)
-    return f"{tage}d {rest_stunden}h"
-
-
-def berechne_statistik_zeile(name: str, gruppe: pd.DataFrame) -> dict:
+def berechne_kennzahlen(gruppe: pd.DataFrame, label: str) -> dict:
     trades = len(gruppe)
-    gewinne = gruppe[gruppe["Gewinn_USD"] > 0]["Gewinn_USD"]
-    verluste = gruppe[gruppe["Gewinn_USD"] <= 0]["Gewinn_USD"]
-
-    trefferquote = (len(gewinne) / trades * 100) if trades > 0 else 0.0
-    netto_pnl = gruppe["Gewinn_USD"].sum()
-
-    brutto_gewinn = gewinne.sum()
-    brutto_verlust = abs(verluste.sum())
-    if brutto_verlust > 0:
-        profit_faktor = f"{brutto_gewinn / brutto_verlust:.2f}"
-    elif brutto_gewinn > 0:
-        profit_faktor = "∞"
-    else:
-        profit_faktor = "0.00"
-
-    avg_win = gewinne.mean() if len(gewinne) > 0 else 0.0
-    avg_loss = verluste.mean() if len(verluste) > 0 else 0.0
-    avg_dauer = formatiere_dauer(gruppe["Haltedauer"].mean())
+    wins = int((gruppe["Gewinn_USD"] > 0).sum())
+    losses = trades - wins
+    win_rate = (wins / trades * 100) if trades > 0 else 0.0
+    brutto_gewinn = float(gruppe.loc[gruppe["Gewinn_USD"] > 0, "Gewinn_USD"].sum())
+    brutto_verlust = abs(float(gruppe.loc[gruppe["Gewinn_USD"] <= 0, "Gewinn_USD"].sum()))
+    profit_faktor = round(brutto_gewinn / brutto_verlust, 2) if brutto_verlust > 0 else float("inf")
+    netto_pnl = float(gruppe["Gewinn_USD"].sum())
+    avg_pct = float(gruppe["Gewinn_Pct"].mean()) if trades > 0 else 0.0
 
     return {
-        "Strategie": name,
+        "Kategorie": label,
         "Trades": trades,
-        "Trefferquote [%]": round(trefferquote, 2),
-        "Netto-PnL [$]": round(netto_pnl, 2),
+        "Siege": wins,
+        "Verluste": losses,
+        "Trefferquote [%]": round(win_rate, 2),
         "Profit-Faktor": profit_faktor,
-        "Ø Gewinn [$]": round(avg_win, 2),
-        "Ø Verlust [$]": round(avg_loss, 2),
-        "Ø Haltedauer": avg_dauer,
+        "Ø Trade [%]": round(avg_pct, 2),
+        "Netto PnL [$]": round(netto_pnl, 2),
     }
 
 
-def werte_journal_aus(titel: str, pfad: str) -> bool:
-    if not os.path.exists(pfad):
-        return False
+print("\n================ 24/7 MULTI-ASSET BOT ANALYTICS ================")
 
-    df = pd.read_csv(pfad)
-    if df.empty:
-        return False
-
-    start_zeit = pd.to_datetime(df["Einstieg_Zeit"], utc=True, errors="coerce")
-    ende_zeit = pd.to_datetime(df["Ausstieg_Zeit"], utc=True, errors="coerce")
-    df["Haltedauer"] = ende_zeit - start_zeit
-
-    zeilen = []
-    for strategie_name, gruppe in df.groupby("Strategie", sort=False):
-        zeilen.append(berechne_statistik_zeile(str(strategie_name), gruppe))
-
-    zeilen.append(berechne_statistik_zeile("GESAMT-PORTFOLIO", df))
-
-    print(f"\n=== {titel} ({pfad}) ===")
-    print(pd.DataFrame(zeilen).to_string(index=False))
-
-    if "Grund" in df.columns:
-        ausstiege = (
-            df.groupby("Grund")
-            .agg(Anzahl=("Gewinn_USD", "count"), Summe_USD=("Gewinn_USD", "sum"))
-            .reset_index()
-        )
-        ausstiege["Summe_USD"] = ausstiege["Summe_USD"].round(2)
-        print("\nAusstiegsgründe im Detail:")
-        print(ausstiege.to_string(index=False))
-
-    return True
-
-
-def zeige_aktuellen_kontostand():
-    if not os.path.exists(ALPACA_KONTO_DATEI):
-        return
-    with open(ALPACA_KONTO_DATEI, "r", encoding="utf-8") as f:
+# 1. Aktuellen Live-Kontostand & offene Positionen aus alpaca_account.json laden
+if os.path.exists(KONTO_DATEI):
+    with open(KONTO_DATEI, "r", encoding="utf-8") as f:
         konto = json.load(f)
 
-    print("\n=== Aktueller Stand der Strategie-Töpfe (alpaca_account.json) ===")
-    for name, bucket in konto.get("buckets", {}).items():
-        pos = bucket.get("position")
-        if pos:
-            print(
-                f"• {name:<16} | OFFENE POSITION: {pos['units']} Stk @ {pos['entry_price']:.2f} $ "
-                f"(Server-SL: {pos['trailing_sl']:.2f} $) | Rest-Cash: {bucket['cash']:.2f} $"
-            )
-        else:
-            print(f"• {name:<16} | IN CASH: {bucket['cash']:.2f} $ | Abgeschlossene Trades: {bucket['trades']}")
+    startkapital = float(konto.get("startkapital", 30_000.0))
+    buckets = konto.get("buckets", {})
+    offene_liste = []
+    cash_summe = 0.0
+    investiert_summe = 0.0
 
+    for name, b in buckets.items():
+        cash_summe += float(b.get("cash", 0.0))
+        if b.get("position") is not None:
+            pos = b["position"]
+            investiert_summe += float(pos["investiert_usd"])
+            offene_liste.append({
+                "Topf": name,
+                "Einstieg_Zeit": pos["entry_time"],
+                "Einstieg [$]": pos["entry_price"],
+                "Menge": pos["units"],
+                "Einsatz [$]": pos["investiert_usd"],
+                "Trailing SL [$]": pos["trailing_sl"],
+            })
 
-if __name__ == "__main__":
-    gefunden = False
-    for titel, datei in JOURNALE.items():
-        if werte_journal_aus(titel, datei):
-            gefunden = True
+    print(f"Startbudget: {startkapital:,.2f} $ | Freies Cash: {cash_summe:,.2f} $ | Aktiv investiert: {investiert_summe:,.2f} $")
+    if offene_liste:
+        print("\n--- Aktuell laufende Live-Positionen ---")
+        print(pd.DataFrame(offene_liste).to_string(index=False))
+    else:
+        print("Aktuell keine offenen Positionen (100 % Cash).")
+else:
+    print("Hinweis: Noch keine alpaca_account.json gefunden.")
 
-    if not gefunden:
-        print("\n=== Trade-Journal Auswertung ===")
-        print("Noch keine abgeschlossenen Trades im Journal vorhanden.")
-        print("Sobald der erste Trade über alpaca_trader.py geschlossen wird, erscheinen hier alle Kennzahlen.")
+# 2. Abgeschlossene Trades aus alpaca_journal.csv auswerten
+if not os.path.exists(JOURNAL_DATEI):
+    print("\nNoch keine abgeschlossenen Trades in alpaca_journal.csv – sobald der erste Trade schließt, erscheint hier die Statistik.")
+    raise SystemExit(0)
 
-    zeige_aktuellen_kontostand()
+df = pd.read_csv(JOURNAL_DATEI)
+if df.empty:
+    print("\nalpaca_journal.csv ist noch leer.")
+    raise SystemExit(0)
+
+df["Strategie_Typ"] = df["Strategie"].apply(lambda s: s.split(" | ")[-1] if " | " in str(s) else str(s))
+df["Kumuliert_USD"] = df["Gewinn_USD"].cumsum()
+df["Max_Kumuliert"] = df["Kumuliert_USD"].cummax()
+max_dd_usd = float((df["Kumuliert_USD"] - df["Max_Kumuliert"]).min())
+
+gesamt_stats = berechne_kennzahlen(df, "GESAMTPORTFOLIO")
+gesamt_stats["Max Drawdown [$]"] = round(max_dd_usd, 2)
+
+print("\n--- Gesamtperformance (Abgeschlossene Trades) ---")
+print(pd.DataFrame([gesamt_stats]).to_string(index=False))
+
+print("\n--- Aufschlüsselung nach Asset (GLD / SLV / QQQM / BTC) ---")
+asset_rows = [berechne_kennzahlen(grp, sym) for sym, grp in df.groupby("Symbol")]
+print(pd.DataFrame(asset_rows).to_string(index=False))
+
+print("\n--- Aufschlüsselung nach Strategie-Typ ---")
+strat_rows = [berechne_kennzahlen(grp, st) for st, grp in df.groupby("Strategie_Typ")]
+print(pd.DataFrame(strat_rows).to_string(index=False))
+
+# 3. Interaktives Bokeh-Dashboard erzeugen
+chart_datei = "analytics_report.html"
+output_file(chart_datei, title="24/7 Multi-Asset Trading Bot Analytics")
+
+p1 = figure(title="Realisierte Gewinnentwicklung ($)", x_axis_label="Trade Nr.", y_axis_label="Kumulierter Gewinn ($)", width=1100, height=400)
+trade_nr = list(range(1, len(df) + 1))
+p1.line(trade_nr, df["Kumuliert_USD"], line_width=3, color="#1f77b4", legend_label="Kumulierter PnL ($)")
+p1.circle(trade_nr, df["Kumuliert_USD"], size=7, color="#1f77b4")
+p1.legend.location = "top_left"
+
+asset_pnl = df.groupby("Symbol")["Gewinn_USD"].sum()
+symbole = list(asset_pnl.index)
+werte = list(asset_pnl.values)
+farben = ["#2ca02c" if v >= 0 else "#d62728" for v in werte]
+
+p2 = figure(x_range=symbole, title="Netto-Gewinn / Verlust je Asset ($)", y_axis_label="PnL ($)", width=1100, height=350)
+p2.vbar(x=symbole, top=werte, width=0.45, color=farben)
+
+save(column(p1, p2))
+webbrowser.open("file://" + os.path.abspath(chart_datei))

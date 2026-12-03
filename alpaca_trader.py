@@ -1,10 +1,12 @@
 import csv
+from datetime import datetime
 import json
 import math
 import os
 import time
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 import pandas as pd
 import yfinance as yf
@@ -55,7 +57,7 @@ def ziel_gewichtung() -> dict[str, float]:
     return gewichte
 
 
-def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -> dict:
+def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -> dict | list:
     if not ALPACA_KEY or not ALPACA_SECRET:
         raise RuntimeError("ALPACA_API_KEY oder ALPACA_SECRET_KEY fehlt in den Umgebungsvariablen!")
 
@@ -64,7 +66,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "HybridVP247Bot/5.0",
+        "User-Agent": "HybridVP247Bot/6.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -182,7 +184,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "HybridVP247Bot/5.0",
+            "User-Agent": "HybridVP247Bot/6.0",
         },
     )
     try:
@@ -196,6 +198,7 @@ def neues_portfolio() -> dict:
     return {
         "startkapital": STARTKAPITAL,
         "letztes_rebalancing": None,
+        "letzter_abendreport": None,
         "buckets": {
             key: {
                 "cash": round(STARTKAPITAL * anteil, 2),
@@ -214,6 +217,7 @@ def lade_konto() -> dict:
             daten = json.load(f)
         if "buckets" in daten and set(daten["buckets"].keys()) == erwartete_keys:
             daten.setdefault("letztes_rebalancing", None)
+            daten.setdefault("letzter_abendreport", None)
             return daten
     return neues_portfolio()
 
@@ -232,12 +236,23 @@ def logge_trade(eintrag: dict):
         writer.writerow(eintrag)
 
 
-# 1. Alpaca-Verbindung, Kontostand & US-Börsenzeiten prüfen
+# 1. Alpaca-Verbindung, Kontostand, offene Orders & Positionen laden
 broker_account = alpaca_request(f"{TRADING_URL}/account")
 clock = alpaca_request(f"{TRADING_URL}/clock")
 us_markt_offen = bool(clock.get("is_open", False))
 broker_cash = float(broker_account.get("cash", 0.0))
 broker_equity = float(broker_account.get("equity", 0.0))
+
+broker_positionen_raw = alpaca_request(f"{TRADING_URL}/positions")
+broker_positionen = {
+    p["symbol"]: float(p.get("qty", 0.0))
+    for p in (broker_positionen_raw if isinstance(broker_positionen_raw, list) else [])
+}
+offene_orders_raw = alpaca_request(f"{TRADING_URL}/orders?status=open")
+offene_orders = {
+    o["id"]: o
+    for o in (offene_orders_raw if isinstance(offene_orders_raw, list) else [])
+}
 
 # 2. Makro-Daten: US-Dollar-Index (DXY < 50-Tage-SMA) für Edelmetalle (GLD & SLV)
 dxy_raw = yf.Ticker("DX-Y.NYB").history(period="120d", interval="1d")["Close"].dropna()
@@ -365,7 +380,76 @@ konto = lade_konto()
 meldungen = []
 jetzt_dt = pd.Timestamp.now()
 
-# 4. Quartals-Rebalancing (90d)
+# 4. Alpaca-Selbstabgleich (Reconciliation: Lokale Töpfe vs. echte Broker-Positionen & Stops)
+for symbol, asset_cfg in ASSETS.items():
+    broker_key = symbol.replace("/", "")
+    broker_qty = broker_positionen.get(broker_key, 0.0)
+    asset_buckets = [
+        (k, b) for k, b in konto["buckets"].items()
+        if signale[k]["symbol"] == symbol and b["position"] is not None
+    ]
+    lokale_qty = sum(float(b["position"]["units"]) for _, b in asset_buckets)
+
+    # Fall 1: Lokal noch als investiert geführt, aber auf Alpaca nicht mehr vorhanden
+    if lokale_qty > 1e-6 and broker_qty <= 1e-6:
+        for key, bucket in asset_buckets:
+            pos = bucket["position"]
+            exit_kurs = markt_daten[symbol]["kurs"]
+            sl_order_id = pos.get("sl_order_id")
+            if sl_order_id:
+                try:
+                    info = alpaca_request(f"{TRADING_URL}/orders/{sl_order_id}")
+                    if info.get("status") == "filled" and info.get("filled_avg_price"):
+                        exit_kurs = float(info["filled_avg_price"])
+                except Exception:
+                    pass
+
+            erloes = float(pos["units"]) * exit_kurs
+            gewinn_usd = erloes - pos["investiert_usd"]
+            gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
+            bucket["cash"] = round(bucket["cash"] + erloes, 2)
+            bucket["position"] = None
+            bucket["trades"] += 1
+
+            logge_trade({
+                "Strategie": key,
+                "Symbol": symbol,
+                "Einstieg_Zeit": pos["entry_time"],
+                "Ausstieg_Zeit": markt_daten[symbol]["zeit"],
+                "Einstieg_Kurs": round(pos["entry_price"], 2),
+                "Ausstieg_Kurs": round(exit_kurs, 2),
+                "Anteile": pos["units"],
+                "Grund": "Alpaca Sync-Ausstieg",
+                "Gewinn_USD": round(gewinn_usd, 2),
+                "Gewinn_Pct": round(gewinn_pct, 2),
+                "Topf_Neu": bucket["cash"],
+            })
+            meldungen.append(
+                f"**[ALPACA SYNC | {key}]**\n"
+                f"• Position auf Alpaca geschlossen erkannt ({exit_kurs:.2f} $) | Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**"
+            )
+
+    # Fall 2: Offene ETF-Position ohne aktive Server-Stop-Order -> sofort neu absichern
+    elif not asset_cfg["is_crypto"] and broker_qty > 0:
+        for key, bucket in asset_buckets:
+            pos = bucket["position"]
+            sl_id = pos.get("sl_order_id")
+            if sl_id and sl_id not in offene_orders:
+                try:
+                    sl_check = alpaca_request(f"{TRADING_URL}/orders/{sl_id}")
+                    if sl_check.get("status") != "filled":
+                        neue_id, neuer_stop = platziere_server_trailing_stop(symbol, int(pos["units"]), TRAILING_SL)
+                        pos["sl_order_id"] = neue_id
+                        if neuer_stop > 0:
+                            pos["trailing_sl"] = round(neuer_stop, 2)
+                        meldungen.append(
+                            f"**[STOP-SCHUTZ ERNEUERT | {key}]**\n"
+                            f"• Serverseitiger 2,5 % Trailing Stop für {pos['units']} Stk {symbol} neu gesetzt ({pos['trailing_sl']:.2f} $)."
+                        )
+                except Exception:
+                    pass
+
+# 5. Quartals-Rebalancing (90d)
 if konto["letztes_rebalancing"] is None:
     konto["letztes_rebalancing"] = str(jetzt_dt)
 else:
@@ -381,7 +465,7 @@ else:
             f"• Gesamtbudget (**{gesamt_cash:.2f} $**) wieder exakt auf alle 12 Töpfe verteilt."
         )
 
-# 5. Alle 12 Strategie-Töpfe verwalten & Orders ausführen
+# 6. Alle 12 Strategie-Töpfe verwalten & Orders ausführen
 for key, bucket in konto["buckets"].items():
     sig = signale[key]
     symbol = sig["symbol"]
@@ -578,9 +662,51 @@ for key, bucket in konto["buckets"].items():
                 f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
 
+# 7. Gesamtwert berechnen & täglichen Abendreport (ab 22:05 MEZ) prüfen
+gesamt_wert = 0.0
+offene_pos_anzahl = 0
+gesamt_trades = 0
+
+for key, bucket in konto["buckets"].items():
+    sig = signale[key]
+    aktueller_kurs = markt_daten[sig["symbol"]]["kurs"]
+    gesamt_trades += bucket["trades"]
+    if bucket["position"] is not None:
+        offene_pos_anzahl += 1
+        gesamt_wert += bucket["position"]["units"] * aktueller_kurs + bucket["cash"]
+    else:
+        gesamt_wert += bucket["cash"]
+
+gesamt_pnl = gesamt_wert - konto["startkapital"]
+gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100
+
+jetzt_de = datetime.now(ZoneInfo("Europe/Berlin"))
+heute_de_str = jetzt_de.strftime("%Y-%m-%d")
+abend_zeitfenster = (jetzt_de.hour == 22 and jetzt_de.minute >= 5) or (jetzt_de.hour == 23)
+
+if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
+    konto["letzter_abendreport"] = heute_de_str
+    asset_zeilen = []
+    for sym, info in markt_daten.items():
+        sym_wert = sum(
+            (b["position"]["units"] * info["kurs"] + b["cash"]) if b["position"] is not None else b["cash"]
+            for k, b in konto["buckets"].items()
+            if signale[k]["symbol"] == sym
+        )
+        poc_tag = "> POC" if info["kurs"] > info["poc"] else "<= POC"
+        asset_zeilen.append(f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $) | Töpfe: **{sym_wert:.2f} $**")
+
+    meldungen.append(
+        f"**[TAGESREPORT {heute_de_str} | 22:05 MEZ]**\n"
+        f"• Bot-Portfolio: **{gesamt_wert:.2f} $** (**{gesamt_pnl:+.2f} $ / {gesamt_pct:+.2f} %**)\n"
+        f"• Aktive Positionen: **{offene_pos_anzahl} / 12** | Abgeschlossene Trades: **{gesamt_trades}**\n"
+        f"• Makro-Filter: {dxy_info}\n"
+        + "\n".join(asset_zeilen)
+    )
+
 speichere_konto(konto)
 
-# 6. Multi-Asset 24/7 Hybrid-Dashboard im Terminal ausgeben
+# 8. Multi-Asset 24/7 Hybrid-Dashboard im Terminal ausgeben
 markt_text = "US-BÖRSE OFFEN + BTC 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/USD 24/7 AKTIV"
 kurse_text = " | ".join(
     f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $)" for sym, info in markt_daten.items()
@@ -592,7 +718,6 @@ print(f"Handelsstatus:          {markt_text}")
 print(f"Live-Kurse & VP-POC:    {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
-gesamt_wert = 0.0
 for key, bucket in konto["buckets"].items():
     sig = signale[key]
     aktueller_kurs = markt_daten[sig["symbol"]]["kurs"]
@@ -612,11 +737,8 @@ for key, bucket in konto["buckets"].items():
         hinweis = sig["info"] if sig["makro_ok"] else "Pausiert (DXY-Filter)"
         status = f"CASH ({hinweis})"
 
-    gesamt_wert += wert
     print(f"• {key:<27} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
 
-gesamt_pnl = gesamt_wert - konto["startkapital"]
-gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100
 print("-" * 116)
 print(f"24/7 PORTFOLIO GESAMT:      {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
 
