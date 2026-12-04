@@ -27,16 +27,18 @@ CRYPTO_DATA_URL = "https://data.alpaca.markets/v1beta3/crypto/us"
 KONTO_DATEI = "alpaca_account.json"
 JOURNAL_DATEI = "alpaca_journal.csv"
 
-STARTKAPITAL = 30_000.0    # 30.000 $ Bot-Budget innerhalb eures 100.000 $ Alpaca-Demokontos
+STARTKAPITAL = 90_000.0    # 90.000 $ aktives Bot-Budget (10.000 $ Puffer im 100k Demokonto)
 TRAILING_SL = 0.025        # 2,5 % Trailing Stop
-REBALANCING_TAGE = 90      # Quartalsweises Rebalancing
-ZIEL_ATR_PCT = 0.012       # 1,2 % Ziel-Volatilität für ATR-Positions-Sizing
+ZIEL_ATR_PCT = 0.015       # 1,5 % Ziel-Volatilität für High-Beta Assets
 
 ASSETS = {
-    "GLD": {"yf_ticker": "GLD", "anteil": 0.30, "dxy_filter": True, "is_crypto": False},
-    "SLV": {"yf_ticker": "SLV", "anteil": 0.20, "dxy_filter": True, "is_crypto": False},
-    "QQQM": {"yf_ticker": "QQQM", "anteil": 0.25, "dxy_filter": False, "is_crypto": False},
-    "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.25, "dxy_filter": False, "is_crypto": True},
+    "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.20, "dxy_filter": False, "is_crypto": True},
+    "ETH/USD": {"yf_ticker": "ETH-USD", "anteil": 0.15, "dxy_filter": False, "is_crypto": True},
+    "SOL/USD": {"yf_ticker": "SOL-USD", "anteil": 0.15, "dxy_filter": False, "is_crypto": True},
+    "NVDA": {"yf_ticker": "NVDA", "anteil": 0.20, "dxy_filter": False, "is_crypto": False},
+    "QQQM": {"yf_ticker": "QQQM", "anteil": 0.10, "dxy_filter": False, "is_crypto": False},
+    "GLD": {"yf_ticker": "GLD", "anteil": 0.10, "dxy_filter": True, "is_crypto": False},
+    "SLV": {"yf_ticker": "SLV", "anteil": 0.10, "dxy_filter": True, "is_crypto": False},
 }
 
 STRATEGIE_GEWICHTUNG = {
@@ -78,7 +80,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "HybridATR247Bot/7.0",
+        "User-Agent": "HybridTurbo90kBot/8.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -196,7 +198,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "HybridATR247Bot/7.0",
+            "User-Agent": "HybridTurbo90kBot/8.0",
         },
     )
     try:
@@ -206,19 +208,41 @@ def sende_discord(nachricht: str):
         print(f"Discord-Hinweis: {e}")
 
 
-def neues_portfolio() -> dict:
+def neues_portfolio(bestehende_buckets: dict | None = None) -> dict:
+    gewichte = ziel_gewichtung()
+    buckets = {}
+    bereits_investiert = 0.0
+    offene_positionen = {}
+
+    if bestehende_buckets:
+        for key, old_b in bestehende_buckets.items():
+            if key in gewichte and old_b.get("position") is not None:
+                offene_positionen[key] = old_b["position"]
+                bereits_investiert += float(old_b["position"].get("investiert_usd", 0.0))
+
+    freies_start_cash = max(0.0, STARTKAPITAL - bereits_investiert)
+    freie_keys = [k for k in gewichte if k not in offene_positionen]
+    freie_gewichte_summe = sum(gewichte[k] for k in freie_keys) or 1.0
+
+    for key in gewichte:
+        if key in offene_positionen:
+            buckets[key] = {
+                "cash": 0.0,
+                "position": offene_positionen[key],
+                "trades": bestehende_buckets[key].get("trades", 0) if bestehende_buckets else 0,
+            }
+        else:
+            anteil_norm = gewichte[key] / freie_gewichte_summe
+            buckets[key] = {
+                "cash": round(freies_start_cash * anteil_norm, 2),
+                "position": None,
+                "trades": bestehende_buckets.get(key, {}).get("trades", 0) if bestehende_buckets else 0,
+            }
+
     return {
         "startkapital": STARTKAPITAL,
-        "letztes_rebalancing": None,
         "letzter_abendreport": None,
-        "buckets": {
-            key: {
-                "cash": round(STARTKAPITAL * anteil, 2),
-                "position": None,
-                "trades": 0,
-            }
-            for key, anteil in ziel_gewichtung().items()
-        },
+        "buckets": buckets,
     }
 
 
@@ -227,10 +251,14 @@ def lade_konto() -> dict:
     if os.path.exists(KONTO_DATEI):
         with open(KONTO_DATEI, "r", encoding="utf-8") as f:
             daten = json.load(f)
-        if "buckets" in daten and set(daten["buckets"].keys()) == erwartete_keys:
-            daten.setdefault("letztes_rebalancing", None)
+        if (
+            "buckets" in daten
+            and set(daten["buckets"].keys()) == erwartete_keys
+            and float(daten.get("startkapital", 0.0)) == STARTKAPITAL
+        ):
             daten.setdefault("letzter_abendreport", None)
             return daten
+        return neues_portfolio(daten.get("buckets"))
     return neues_portfolio()
 
 
@@ -285,7 +313,7 @@ if len(dxy_raw) > 50:
     dxy_info = (
         f"{dxy_kurs:.2f} < SMA50 {dxy_sma50:.2f} (Rückenwind – Gold/Silber aktiv)"
         if dxy_makro_ok
-        else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Nasdaq & BTC aktiv)"
+        else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Krypto & Tech aktiv)"
     )
 
 # 3. Marktdaten, Hybrid-Signale, Volume Profile / Delta & ATR-Sizing berechnen
@@ -305,7 +333,7 @@ for symbol, asset_cfg in ASSETS.items():
     bb_low = bollinger_lower(close, 20, 1.5)
 
     atr_pct = berechne_atr_pct(daten)
-    size_faktor = min(1.0, max(0.35, ZIEL_ATR_PCT / atr_pct)) if atr_pct > 0 else 1.0
+    size_faktor = min(1.0, max(0.45, ZIEL_ATR_PCT / atr_pct)) if atr_pct > 0 else 1.0
 
     live_kurs, quelle = hole_live_kurs(symbol, asset_cfg["is_crypto"], float(close.iloc[-1]))
     kerzen_zeit = str(daten.index[-1])
@@ -318,13 +346,13 @@ for symbol, asset_cfg in ASSETS.items():
     vp_delta_ok = (live_kurs > poc_aktuell) and (delta_aktuell > 0)
 
     if live_kurs <= poc_aktuell and delta_aktuell <= 0:
-        vp_status = f"VP/Delta blockiert (Kurs <= POC {poc_aktuell:.2f} $ & Delta -)"
+        vp_status = f"VP/Delta blockiert (<= POC {poc_aktuell:.2f} $ & Delta -)"
     elif live_kurs <= poc_aktuell:
-        vp_status = f"VP blockiert (Kurs <= POC {poc_aktuell:.2f} $)"
+        vp_status = f"VP blockiert (<= POC {poc_aktuell:.2f} $)"
     elif delta_aktuell <= 0:
-        vp_status = f"Delta blockiert (Verkaufsdruck < 0 | POC {poc_aktuell:.2f} $)"
+        vp_status = f"Delta blockiert (Delta < 0 | POC {poc_aktuell:.2f} $)"
     else:
-        vp_status = f"VP+Delta OK (Kurs > POC {poc_aktuell:.2f} $ & Delta +)"
+        vp_status = f"VP+Delta OK (> POC {poc_aktuell:.2f} $ & Delta +)"
 
     markt_daten[symbol] = {
         "kurs": live_kurs,
@@ -395,7 +423,7 @@ for symbol, asset_cfg in ASSETS.items():
 
 konto = lade_konto()
 meldungen = []
-jetzt_dt = pd.Timestamp.now()
+trade_geschlossen = False
 
 # 4. Alpaca-Selbstabgleich (Reconciliation: Lokale Töpfe vs. echte Broker-Positionen & Stops)
 for symbol, asset_cfg in ASSETS.items():
@@ -426,6 +454,7 @@ for symbol, asset_cfg in ASSETS.items():
             bucket["cash"] = round(bucket["cash"] + erloes, 2)
             bucket["position"] = None
             bucket["trades"] += 1
+            trade_geschlossen = True
 
             logge_trade({
                 "Strategie": key,
@@ -464,23 +493,7 @@ for symbol, asset_cfg in ASSETS.items():
                 except Exception:
                     pass
 
-# 5. Quartals-Rebalancing (90d)
-if konto["letztes_rebalancing"] is None:
-    konto["letztes_rebalancing"] = str(jetzt_dt)
-else:
-    letztes_rebal_dt = pd.Timestamp(konto["letztes_rebalancing"])
-    alle_in_cash = all(b["position"] is None for b in konto["buckets"].values())
-    if alle_in_cash and (jetzt_dt - letztes_rebal_dt).days >= REBALANCING_TAGE:
-        gesamt_cash = sum(b["cash"] for b in konto["buckets"].values())
-        for key, anteil in ziel_gewichtung().items():
-            konto["buckets"][key]["cash"] = round(gesamt_cash * anteil, 2)
-        konto["letztes_rebalancing"] = str(jetzt_dt)
-        meldungen.append(
-            f"**[24/7 HYBRID PORTFOLIO REBALANCING]**\n"
-            f"• Gesamtbudget (**{gesamt_cash:.2f} $**) wieder exakt auf alle 12 Töpfe verteilt."
-        )
-
-# 6. Alle 12 Strategie-Töpfe verwalten & Orders ausführen
+# 5. Alle 21 Strategie-Töpfe verwalten & Orders ausführen
 for key, bucket in konto["buckets"].items():
     sig = signale[key]
     symbol = sig["symbol"]
@@ -512,6 +525,7 @@ for key, bucket in konto["buckets"].items():
                 bucket["cash"] = round(bucket["cash"] + erloes, 2)
                 bucket["position"] = None
                 bucket["trades"] += 1
+                trade_geschlossen = True
 
                 logge_trade({
                     "Strategie": key,
@@ -538,7 +552,7 @@ for key, bucket in konto["buckets"].items():
                     pos["trailing_sl"] = neuer_sl
             continue
 
-        # --- ETF-VERWALTUNG (GLD, SLV, QQQM mit serverseitigem GTC Trailing Stop) ---
+        # --- US-AKTIEN/ETF-VERWALTUNG (NVDA, QQQM, GLD, SLV mit serverseitigem GTC Trailing Stop) ---
         sl_order_id = pos.get("sl_order_id")
         sl_status_info = alpaca_request(f"{TRADING_URL}/orders/{sl_order_id}") if sl_order_id else {}
 
@@ -554,6 +568,7 @@ for key, bucket in konto["buckets"].items():
             bucket["cash"] = round(bucket["cash"] + erloes, 2)
             bucket["position"] = None
             bucket["trades"] += 1
+            trade_geschlossen = True
 
             logge_trade({
                 "Strategie": key,
@@ -596,6 +611,7 @@ for key, bucket in konto["buckets"].items():
             bucket["cash"] = round(bucket["cash"] + erloes, 2)
             bucket["position"] = None
             bucket["trades"] += 1
+            trade_geschlossen = True
 
             logge_trade({
                 "Strategie": key,
@@ -626,6 +642,7 @@ for key, bucket in konto["buckets"].items():
         poc_info = markt_daten[symbol]["poc"]
         size_faktor = markt_daten[symbol]["size_faktor"]
         ziel_budget = bucket["cash"] * size_faktor * 0.995
+        coin_einheit = symbol.split("/")[0]
 
         if is_crypto:
             investiert = round(ziel_budget, 2)
@@ -646,8 +663,8 @@ for key, bucket in konto["buckets"].items():
             }
 
             meldungen.append(
-                f"**[24/7 HYBRID KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile:.5f} BTC** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
+                f"**[24/7 TURBO KAUF {symbol} | {key}]**\n"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile:.5f} {coin_einheit}** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
                 f"• 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
         else:
@@ -676,10 +693,20 @@ for key, bucket in konto["buckets"].items():
             }
 
             meldungen.append(
-                f"**[HYBRID KAUF {symbol} | {key}]**\n"
+                f"**[TURBO KAUF {symbol} | {key}]**\n"
                 f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
                 f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
             )
+
+# 6. Sofort-Zinseszins: Nach jedem geschlossenen Trade freies Cash direkt auf freie Töpfe skalieren
+if trade_geschlossen:
+    gewichte = ziel_gewichtung()
+    freie_keys = [k for k, b in konto["buckets"].items() if b["position"] is None]
+    if len(freie_keys) >= 2:
+        freies_cash = sum(konto["buckets"][k]["cash"] for k in freie_keys)
+        gesamt_anteil = sum(gewichte[k] for k in freie_keys) or 1.0
+        for k in freie_keys:
+            konto["buckets"][k]["cash"] = round(freies_cash * (gewichte[k] / gesamt_anteil), 2)
 
 # 7. Gesamtwert berechnen & täglichen Abendreport (ab 22:05 MEZ) prüfen
 gesamt_wert = 0.0
@@ -714,30 +741,30 @@ if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
         )
         poc_tag = "> POC" if info["kurs"] > info["poc"] else "<= POC"
         asset_zeilen.append(
-            f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $ | ATR-Size {info['size_faktor'] * 100:.0f} %) | Töpfe: **{sym_wert:.2f} $**"
+            f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $) | Töpfe: **{sym_wert:.2f} $**"
         )
 
     meldungen.append(
         f"**[TAGESREPORT {heute_de_str} | 22:05 MEZ]**\n"
-        f"• Bot-Portfolio: **{gesamt_wert:.2f} $** (**{gesamt_pnl:+.2f} $ / {gesamt_pct:+.2f} %**)\n"
-        f"• Aktive Positionen: **{offene_pos_anzahl} / 12** | Abgeschlossene Trades: **{gesamt_trades}**\n"
+        f"• Bot-Portfolio (90k Turbo): **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**)\n"
+        f"• Aktive Positionen: **{offene_pos_anzahl} / 21** | Abgeschlossene Trades: **{gesamt_trades}**\n"
         f"• Makro-Filter: {dxy_info}\n"
         + "\n".join(asset_zeilen)
     )
 
 speichere_konto(konto)
 
-# 8. Multi-Asset 24/7 Hybrid-Dashboard im Terminal ausgeben
-markt_text = "US-BÖRSE OFFEN + BTC 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/USD 24/7 AKTIV"
+# 8. Multi-Asset 24/7 Turbo-Dashboard im Terminal ausgeben
+markt_text = "US-BÖRSE OFFEN + KRYPTO 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/ETH/SOL 24/7 AKTIV"
 kurse_text = " | ".join(
-    f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $ | Size {info['size_faktor'] * 100:.0f} %)"
+    f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $)"
     for sym, info in markt_daten.items()
 )
 
-print(f"\n=== 24/7 Hybrid + ATR Multi-Asset Trader (GLD / SLV / QQQM / BTC) | Stand: {neuester_zeitstempel} ===")
+print(f"\n=== 24/7 Hybrid Turbo Trader (90k | 7 Märkte | 21 Töpfe) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
 print(f"Handelsstatus:          {markt_text}")
-print(f"Live-Kurse & ATR-Size:  {kurse_text}")
+print(f"Live-Kurse & VP-POC:    {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
 for key, bucket in konto["buckets"].items():
@@ -749,7 +776,7 @@ for key, bucket in konto["buckets"].items():
         positions_wert = pos["units"] * aktueller_kurs
         wert = positions_wert + bucket["cash"]
         pnl = positions_wert - pos["investiert_usd"]
-        einheit = "BTC" if sig["is_crypto"] else "Stk"
+        einheit = sig["symbol"].split("/")[0] if sig["is_crypto"] else "Stk"
         status = (
             f"INVESTIERT ({pos['units']} {einheit} | SL: {pos['trailing_sl']:.2f} $ "
             f"| Rest: {bucket['cash']:.2f} $ | {pnl:+.2f} $)"
@@ -761,8 +788,8 @@ for key, bucket in konto["buckets"].items():
 
     print(f"• {key:<27} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
 
-print("-" * 116)
-print(f"24/7 PORTFOLIO GESAMT:      {gesamt_wert:.2f} $ ({gesamt_pnl:+.2f} $ | {gesamt_pct:+.2f} %)")
+print("-" * 120)
+print(f"24/7 PORTFOLIO GESAMT:      {gesamt_wert:,.2f} $ ({gesamt_pnl:+,.2f} $ | {gesamt_pct:+.2f} %)")
 
 if meldungen:
     komplette_nachricht = "\n\n".join(meldungen)
