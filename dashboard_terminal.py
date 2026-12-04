@@ -23,6 +23,7 @@ ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY")
 
 KONTO_DATEI = "alpaca_account.json"
 JOURNAL_DATEI = "alpaca_journal.csv"
+TELEMETRIE_DATEI = "bot_telemetry.json"
 HOST = "127.0.0.1"
 PORT = 8050
 MAX_OVERNIGHT_SPREAD_PCT = 0.20
@@ -46,8 +47,24 @@ def ema(values, n: int) -> pd.Series:
     return pd.Series(values).ewm(span=n, adjust=False).mean()
 
 
+def berechne_atr_pct(df: pd.DataFrame, n: int = 14) -> float:
+    prev_close = df["Close"].shift(1)
+    tr = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - prev_close).abs(),
+        (df["Low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    atr_serie = (tr.rolling(n).mean() / df["Close"]).fillna(0.015)
+    return float(atr_serie.iloc[-1])
+
+
+def berechne_dynamischen_stop_pct(atr_pct: float) -> float:
+    if atr_pct <= 0:
+        return 0.025
+    return round(min(0.045, max(0.015, atr_pct * 2.0)), 4)
+
+
 def aktuelle_us_session() -> tuple[bool, bool, str]:
-    """Liefert (session_24_5_aktiv, us_hauptboerse, session_name)."""
     jetzt_ny = datetime.now(ZoneInfo("America/New_York"))
     wd = jetzt_ny.weekday()
     t = jetzt_ny.time()
@@ -93,7 +110,6 @@ def sync_git_im_hintergrund():
 
 
 def hole_live_kurse_und_spreads(us_hauptboerse: bool) -> tuple[dict[str, float], dict[str, float]]:
-    """Holt Echtzeit-Ticks (inkl. Overnight Bid/Ask-Mid & Spread %) von Alpaca + Kraken-Backup."""
     kurse: dict[str, float] = {}
     spreads: dict[str, float] = {}
 
@@ -173,6 +189,25 @@ def hole_live_kurse_und_spreads(us_hauptboerse: bool) -> tuple[dict[str, float],
     return kurse, spreads
 
 
+def _konvertiere_zu_berlin_naiv(index: pd.DatetimeIndex, is_crypto: bool) -> pd.DatetimeIndex:
+    if index.tz is None:
+        src_tz = "UTC" if is_crypto else "America/New_York"
+        index = index.tz_localize(src_tz)
+    return index.tz_convert("Europe/Berlin").tz_localize(None)
+
+
+def _parse_trade_ts_berlin(ts_str: str, is_crypto: bool) -> pd.Timestamp | None:
+    if not ts_str or str(ts_str) == "nan":
+        return None
+    ts = pd.to_datetime(str(ts_str), errors="coerce")
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is None:
+        src_tz = "UTC" if is_crypto else "America/New_York"
+        ts = ts.tz_localize(src_tz)
+    return ts.tz_convert("Europe/Berlin").tz_localize(None)
+
+
 def _baue_kerzen_liste(df_bars: pd.DataFrame, count: int = 60) -> list[dict]:
     sub = df_bars.tail(count).copy()
     close = df_bars["Close"]
@@ -186,6 +221,7 @@ def _baue_kerzen_liste(df_bars: pd.DataFrame, count: int = 60) -> list[dict]:
     liste = []
     for idx, r in sub.iterrows():
         liste.append({
+            "ts_iso": idx.strftime("%Y-%m-%d %H:%M:%S"),
             "t": idx.strftime("%d.%m %H:%M"),
             "o": round(float(r["Open"]), 2),
             "h": round(float(r["High"]), 2),
@@ -194,8 +230,32 @@ def _baue_kerzen_liste(df_bars: pd.DataFrame, count: int = 60) -> list[dict]:
             "d": round(float(r["Delta"]), 1),
             "e9": round(float(r["e9"]), 2) if pd.notna(r["e9"]) else None,
             "e21": round(float(r["e21"]), 2) if pd.notna(r["e21"]) else None,
+            "markers": [],
         })
     return liste
+
+
+def _hefte_trade_marker_an(kerzen: list[dict], marker_events: list[dict], max_diff_minuten: int):
+    if not kerzen or not marker_events:
+        return
+    bar_times = [pd.Timestamp(k["ts_iso"]) for k in kerzen]
+    for ev in marker_events:
+        ev_ts = ev["ts"]
+        if ev_ts is None:
+            continue
+        best_idx = -1
+        best_diff = pd.Timedelta(minutes=max_diff_minuten + 1)
+        for i, bt in enumerate(bar_times):
+            diff = abs(bt - ev_ts)
+            if diff <= best_diff:
+                best_diff = diff
+                best_idx = i
+        if best_idx >= 0:
+            kerzen[best_idx]["markers"].append({
+                "typ": ev["typ"],
+                "preis": ev["preis"],
+                "label": ev["label"],
+            })
 
 
 def hole_historische_basis() -> tuple[dict, dict]:
@@ -220,17 +280,21 @@ def hole_historische_basis() -> tuple[dict, dict]:
         ticker = yf.Ticker(cfg["yf_ticker"])
         use_prepost = not cfg["is_crypto"]
         df_1h = ticker.history(period="90d", interval="1h", prepost=use_prepost).dropna()
-        if df_1h.index.tz is not None:
-            df_1h.index = df_1h.index.tz_localize(None)
+        df_1h.index = _konvertiere_zu_berlin_naiv(df_1h.index, cfg["is_crypto"])
 
         df_15m = ticker.history(period="5d", interval="15m", prepost=use_prepost).dropna()
-        if df_15m.index.tz is not None:
-            df_15m.index = df_15m.index.tz_localize(None)
         if df_15m.empty:
             df_15m = df_1h.copy()
+        else:
+            df_15m.index = _konvertiere_zu_berlin_naiv(df_15m.index, cfg["is_crypto"])
 
         df_4h = generiere_pa_vp_signale(df_1h)
         close = df_4h["Close"]
+
+        daily_close = df_1h["Close"].resample("1D").last().dropna()
+        daily_ema21 = float(ema(daily_close, 21).iloc[-1]) if len(daily_close) >= 21 else float(ema(close, 21).iloc[-1])
+        atr_pct = berechne_atr_pct(df_4h)
+        dyn_sl_pct = berechne_dynamischen_stop_pct(atr_pct)
 
         bars_map[sym] = {
             "df_1h": df_1h,
@@ -240,6 +304,8 @@ def hole_historische_basis() -> tuple[dict, dict]:
             "s100": sma(close, 100),
             "r14": rsi(close, 14),
             "bb_l": bollinger_lower(close, 20, 1.5),
+            "daily_ema21": round(daily_ema21, 2),
+            "dyn_sl_pct": dyn_sl_pct,
             "kerzen_15m": _baue_kerzen_liste(df_15m, 60),
             "kerzen_1h": _baue_kerzen_liste(df_1h, 60),
             "kerzen_4h": _baue_kerzen_liste(df_4h, 60),
@@ -267,25 +333,53 @@ def lade_terminal_daten() -> dict:
         except Exception:
             pass
 
+    telemetrie = {}
+    if os.path.exists(TELEMETRIE_DATEI):
+        try:
+            with open(TELEMETRIE_DATEI, "r", encoding="utf-8") as f:
+                telemetrie = json.load(f)
+        except Exception:
+            pass
+
     journal_rows = []
     if os.path.exists(JOURNAL_DATEI):
         try:
             df_j = pd.read_csv(JOURNAL_DATEI)
             if not df_j.empty:
-                journal_rows = df_j.tail(40).iloc[::-1].to_dict(orient="records")
+                journal_rows = df_j.tail(50).iloc[::-1].to_dict(orient="records")
         except Exception:
             pass
 
     maerkte_payload = {}
     ereignisse = []
+    journal_tabelle = []
 
-    for row in journal_rows[:15]:
+    for row in journal_rows[:25]:
         pnl_v = float(row.get("Gewinn_USD", 0.0))
-        tag = "PROFIT" if pnl_v >= 0 else "STOP"
+        pnl_p = float(row.get("Gewinn_Pct", 0.0))
+        grund_txt = str(row.get("Grund", ""))
+        tag = "TP" if "Teilgewinn" in grund_txt else ("PROFIT" if pnl_v >= 0 else "STOP")
+        strat_full = str(row.get("Strategie", ""))
+        strat_short = strat_full.split(" | ")[1] if " | " in strat_full else strat_full
+        sym_row = str(row.get("Symbol", ""))
+        exit_t = str(row.get("Ausstieg_Zeit", ""))
+
+        journal_tabelle.append({
+            "zeit": exit_t[5:16] if len(exit_t) >= 16 else exit_t,
+            "symbol": sym_row,
+            "strategie": strat_short,
+            "einstieg": round(float(row.get("Einstieg_Kurs", 0.0)), 2),
+            "ausstieg": round(float(row.get("Ausstieg_Kurs", 0.0)), 2),
+            "grund": grund_txt,
+            "pnl_usd": round(pnl_v, 2),
+            "pnl_pct": round(pnl_p, 2),
+            "tag": tag,
+        })
+
         ereignisse.append({
-            "zeit": str(row.get("Ausstieg_Zeit", ""))[-8:],
+            "zeit": exit_t[-8:] if len(exit_t) >= 8 else exit_t,
             "typ": tag,
-            "text": f"{row.get('Strategie')} • Exit {row.get('Ausstieg_Kurs')} $ ({pnl_v:+.2f} $ | {row.get('Grund')})",
+            "text": f"{strat_full} • Exit {row.get('Ausstieg_Kurs')} $ ({pnl_v:+.2f} $ | {grund_txt})",
         })
 
     gesamt_wert = 0.0
@@ -293,6 +387,7 @@ def lade_terminal_daten() -> dict:
     gesamt_trades = 0
     aktive_pos_gesamt = 0
     dxy_makro_ok = dxy_info["makro_ok"]
+    tel_maerkte = telemetrie.get("maerkte", {})
 
     for sym, cfg in ASSETS.items():
         b_data = bars_map[sym]
@@ -305,6 +400,11 @@ def lade_terminal_daten() -> dict:
         spread_pct = live_spreads.get(sym, 0.05)
         spread_ok = True if (cfg["is_crypto"] or us_hauptboerse) else (spread_pct <= MAX_OVERNIGHT_SPREAD_PCT)
 
+        tel_sym = tel_maerkte.get(sym, {})
+        daily_ema21 = float(tel_sym.get("daily_ema21", b_data["daily_ema21"]))
+        daily_trend_ok = kurs > daily_ema21
+        dyn_sl_pct = float(tel_sym.get("dyn_sl_pct", b_data["dyn_sl_pct"]))
+
         poc = float(df_4h["POC"].iloc[-1]) if pd.notna(df_4h["POC"].iloc[-1]) else kurs
         val = float(df_4h["VAL"].iloc[-1]) if pd.notna(df_4h["VAL"].iloc[-1]) else kurs * 0.98
         vah = float(df_4h["VAH"].iloc[-1]) if pd.notna(df_4h["VAH"].iloc[-1]) else kurs * 1.02
@@ -314,24 +414,31 @@ def lade_terminal_daten() -> dict:
         fp = berechne_footprint_und_waende(df_1h, df_4h, kurs)
         makro_ok = dxy_makro_ok if cfg["dxy_filter"] else True
         wand_frei = (fp["naechste_wid_pct"] > 0.45) or (rel_vol >= 1.15)
-        vp_ok = (kurs > poc) and (delta > 0) and wand_frei
+        vp_ok = (kurs > poc) and (delta > 0) and wand_frei and daily_trend_ok
 
-        tf_kerzen = {}
-        for tf_key, src_list in [
-            ("15m", b_data["kerzen_15m"]),
-            ("1h", b_data["kerzen_1h"]),
-            ("4h", b_data["kerzen_4h"]),
-        ]:
-            klon = [dict(item) for item in src_list]
-            if klon:
-                klon[-1]["c"] = round(kurs, 2)
-                klon[-1]["h"] = round(max(klon[-1]["h"], kurs), 2)
-                klon[-1]["l"] = round(min(klon[-1]["l"], kurs), 2)
-            tf_kerzen[tf_key] = klon
-
-        chg_1h = ((kurs / float(df_1h["Close"].iloc[-2])) - 1) * 100 if len(df_1h) >= 2 else 0.0
-        chg_4h = ((kurs / float(close.iloc[-2])) - 1) * 100 if len(close) >= 2 else 0.0
-        chg_24h = ((kurs / float(close.iloc[-7])) - 1) * 100 if len(close) >= 7 else 0.0
+        # Trade-Marker (BUY, SELL, TP) für diesen Markt sammeln
+        marker_events = []
+        for row in journal_rows:
+            if str(row.get("Symbol", "")) != sym:
+                continue
+            e_ts = _parse_trade_ts_berlin(str(row.get("Einstieg_Zeit", "")), cfg["is_crypto"])
+            a_ts = _parse_trade_ts_berlin(str(row.get("Ausstieg_Zeit", "")), cfg["is_crypto"])
+            grund_s = str(row.get("Grund", ""))
+            if e_ts is not None:
+                marker_events.append({
+                    "ts": e_ts,
+                    "typ": "BUY",
+                    "preis": round(float(row.get("Einstieg_Kurs", 0.0)), 2),
+                    "label": f"BUY {float(row.get('Einstieg_Kurs', 0.0)):.2f}",
+                })
+            if a_ts is not None:
+                m_typ = "TP" if "Teilgewinn" in grund_s else "SELL"
+                marker_events.append({
+                    "ts": a_ts,
+                    "typ": m_typ,
+                    "preis": round(float(row.get("Ausstieg_Kurs", 0.0)), 2),
+                    "label": f"{m_typ} {float(row.get('Ausstieg_Kurs', 0.0)):.2f}",
+                })
 
         sym_buckets = []
         sym_wert = 0.0
@@ -339,6 +446,7 @@ def lade_terminal_daten() -> dict:
         aktive_pos = 0
         avg_entry = None
         min_sl = None
+        be_safe = False
 
         for b_key, b_val in konto.get("buckets", {}).items():
             if not b_key.startswith(f"{sym} | "):
@@ -356,12 +464,25 @@ def lade_terminal_daten() -> dict:
                 sym_pnl += pnl_b
                 avg_entry = float(pos["entry_price"])
                 min_sl = float(pos["trailing_sl"])
+                if pos.get("teilgewinn_genommen"):
+                    be_safe = True
+
+                open_ts = _parse_trade_ts_berlin(str(pos.get("entry_time", "")), cfg["is_crypto"])
+                if open_ts is not None:
+                    marker_events.append({
+                        "ts": open_ts,
+                        "typ": "BUY",
+                        "preis": round(avg_entry, 2),
+                        "label": f"LONG {avg_entry:.2f}",
+                    })
+
                 sym_buckets.append({
                     "name": b_key.split(" | ")[1],
                     "status": "INVESTIERT",
                     "units": pos["units"],
                     "entry": pos["entry_price"],
                     "sl": pos["trailing_sl"],
+                    "be_safe": bool(pos.get("teilgewinn_genommen", False)),
                     "pnl": round(pnl_b, 2),
                 })
             else:
@@ -370,16 +491,36 @@ def lade_terminal_daten() -> dict:
                     "name": b_key.split(" | ")[1],
                     "status": "CASH",
                     "cash": round(cash_b, 2),
+                    "be_safe": False,
                     "pnl": 0.0,
                 })
 
+        tf_kerzen = {}
+        for tf_key, src_list, max_min in [
+            ("15m", b_data["kerzen_15m"], 15),
+            ("1h", b_data["kerzen_1h"], 60),
+            ("4h", b_data["kerzen_4h"], 240),
+        ]:
+            klon = [dict(item, markers=[]) for item in src_list]
+            if klon:
+                klon[-1]["c"] = round(kurs, 2)
+                klon[-1]["h"] = round(max(klon[-1]["h"], kurs), 2)
+                klon[-1]["l"] = round(min(klon[-1]["l"], kurs), 2)
+            _hefte_trade_marker_an(klon, marker_events, max_min)
+            tf_kerzen[tf_key] = klon
+
+        chg_1h = ((kurs / float(df_1h["Close"].iloc[-2])) - 1) * 100 if len(df_1h) >= 2 else 0.0
+        chg_4h = ((kurs / float(close.iloc[-2])) - 1) * 100 if len(close) >= 2 else 0.0
+        chg_24h = ((kurs / float(close.iloc[-7])) - 1) * 100 if len(close) >= 7 else 0.0
+
         gesamt_wert += sym_wert
 
-        trend_score = 35 if kurs > float(s100.iloc[-1]) else 0
-        ema_score = 25 if float(e9.iloc[-1]) > float(e21.iloc[-1]) else 0
-        poc_score = 20 if kurs > poc else 0
-        delta_score = 20 if delta > 0 else 0
-        treiber_score = trend_score + ema_score + poc_score + delta_score
+        trend_score = 30 if kurs > float(s100.iloc[-1]) else 0
+        d1_score = 20 if daily_trend_ok else 0
+        ema_score = 20 if float(e9.iloc[-1]) > float(e21.iloc[-1]) else 0
+        poc_score = 15 if kurs > poc else 0
+        delta_score = 15 if delta > 0 else 0
+        treiber_score = trend_score + d1_score + ema_score + poc_score + delta_score
 
         if not makro_ok:
             signal_status = "PAUSIERT (DXY)"
@@ -391,14 +532,18 @@ def lade_terminal_daten() -> dict:
             signal_status = f"SPREAD {spread_pct:.2f}%"
             diagnose = f"Overnight-Spread ({spread_pct:.2f} %) > {MAX_OVERNIGHT_SPREAD_PCT:.2f} % Schutzgrenze."
         elif aktive_pos > 0:
-            signal_status = f"AKTIV ({aktive_pos}/3 TÖPFE)"
-            diagnose = f"Trailing-Stop überwacht bei {min_sl:,.2f} $ | POC {poc:,.2f} $."
+            be_txt = " | BE-SAFE" if be_safe else ""
+            signal_status = f"AKTIV ({aktive_pos}/3{be_txt})"
+            diagnose = f"ATR-Stop ({dyn_sl_pct * 100:.1f} %) bei {min_sl:,.2f} $ | +2% Ziel: {avg_entry * 1.02:,.2f} $."
+        elif not daily_trend_ok:
+            signal_status = "D1-FILTER"
+            diagnose = f"Kurs unter Daily EMA21 ({daily_ema21:,.2f} $) – warte auf Tages-Trend."
         elif vp_ok and kurs > float(s100.iloc[-1]):
             signal_status = "24/5 BEREIT • TRIGGER"
-            diagnose = f"Filter grün (> POC & Delta + | Spread {spread_pct:.2f} %). Warte auf Einstieg."
+            diagnose = f"D1+POC+Delta grün | ATR-Stop {dyn_sl_pct * 100:.1f} %. Warte auf Einstieg."
         else:
             signal_status = "24/5 SCAN • FILTER"
-            diagnose = f"Kurs {'über' if kurs > poc else 'unter'} POC ({poc:,.2f} $) | Delta {'+' if delta > 0 else '-'} | Spread {spread_pct:.2f} %."
+            diagnose = f"Kurs {'über' if kurs > poc else 'unter'} POC ({poc:,.2f} $) | Delta {'+' if delta > 0 else '-'} | ATR-SL {dyn_sl_pct * 100:.1f} %."
 
         ereignisse.append({
             "zeit": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M:%S"),
@@ -421,6 +566,9 @@ def lade_terminal_daten() -> dict:
             "ema9": round(float(e9.iloc[-1]), 2),
             "ema21": round(float(e21.iloc[-1]), 2),
             "sma100": round(float(s100.iloc[-1]), 2),
+            "daily_ema21": daily_ema21,
+            "daily_trend_ok": daily_trend_ok,
+            "dyn_sl_pct": round(dyn_sl_pct * 100, 1),
             "rsi": round(float(r14.iloc[-1]), 1),
             "bb_low": round(float(bb_l.iloc[-1]), 2),
             "chg_1h": round(chg_1h, 2),
@@ -441,7 +589,9 @@ def lade_terminal_daten() -> dict:
             "sym_pnl": round(sym_pnl, 2),
             "aktive_pos": aktive_pos,
             "avg_entry": avg_entry,
+            "tp_target": round(avg_entry * 1.02, 2) if avg_entry else None,
             "min_sl": min_sl,
+            "be_safe": be_safe,
         }
 
     start_kap = float(konto.get("startkapital", 90_000.0))
@@ -464,6 +614,7 @@ def lade_terminal_daten() -> dict:
 
     return {
         "stand": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M:%S"),
+        "cloud_stand": telemetrie.get("aktualisiert", "Warte auf Cloud-Run"),
         "sync_status": _GIT_SYNC["status"],
         "session_24_5_aktiv": session_24_5_aktiv,
         "us_hauptboerse": us_hauptboerse,
@@ -479,6 +630,7 @@ def lade_terminal_daten() -> dict:
         "auslastung_pct": round(((gesamt_wert - gesamt_cash) / gesamt_wert) * 100, 1) if gesamt_wert > 0 else 0.0,
         "dxy": dxy_info,
         "equity_punkte": equity_punkte,
+        "journal": journal_tabelle,
         "ereignisse": ereignisse[:25],
         "maerkte": maerkte_payload,
     }
@@ -488,7 +640,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<title>QUANT DESK • 24/5 LIVE STREAMING TERMINAL</title>
+<title>QUANT DESK • PRO 24/5 LIVE TERMINAL</title>
 <style>
   :root {
     --bg: #080c14;
@@ -548,12 +700,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--text);
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     font-variant-numeric: tabular-nums;
-    font-size: 11.5px;
-    line-height: 1.4;
-    overflow-x: hidden;
+    font-size: 11px;
+    line-height: 1.35;
+    overflow: hidden;
     transition: background 0.25s ease, color 0.25s ease;
   }
-  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 4px; }
 
@@ -563,14 +715,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     align-items: center;
     background: linear-gradient(90deg, var(--panel) 0%, var(--panel-alt) 100%);
     border-bottom: 1px solid var(--border-hi);
-    padding: 6px 12px;
-    gap: 10px;
+    padding: 5px 12px;
+    gap: 8px;
   }
-  .brand-wrap { display: flex; align-items: center; gap: 10px; }
+  .brand-wrap { display: flex; align-items: center; gap: 8px; }
   .brand {
     color: var(--accent);
     font-weight: 800;
-    font-size: 13px;
+    font-size: 12.5px;
     letter-spacing: 0.8px;
     display: flex;
     align-items: center;
@@ -593,30 +745,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--accent);
     border: 1px solid var(--accent);
     border-radius: 5px;
-    padding: 2px 8px;
+    padding: 2px 7px;
     font-weight: 700;
-    font-size: 11px;
+    font-size: 10.5px;
   }
   .price-box {
     padding: 2px 7px;
     border-radius: 5px;
     font-weight: 700;
-    font-size: 12.5px;
+    font-size: 12px;
     transition: background 0.35s ease;
   }
   .flash-up { background: rgba(16, 185, 129, 0.32) !important; }
   .flash-dn { background: rgba(244, 63, 94, 0.32) !important; }
 
-  .asset-tabs { display: flex; gap: 5px; flex-wrap: wrap; }
+  .asset-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
   .tab-btn {
     background: var(--panel);
     color: var(--muted);
     border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 3px 9px;
+    border-radius: 5px;
+    padding: 2px 8px;
     cursor: pointer;
     font-family: inherit;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
     transition: all 0.15s ease;
   }
@@ -626,7 +778,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: #050810;
     font-weight: 700;
     border-color: var(--accent);
-    box-shadow: 0 0 12px var(--accent-soft);
+    box-shadow: 0 0 10px var(--accent-soft);
   }
   .tf-btn {
     background: var(--panel);
@@ -641,15 +793,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .tf-btn.active { background: var(--accent); color: #050810; border-color: var(--accent); }
 
-  .right-controls { display: flex; align-items: center; gap: 8px; }
+  .right-controls { display: flex; align-items: center; gap: 7px; }
   .theme-btn {
     background: var(--panel);
     color: var(--text);
     border: 1px solid var(--border-hi);
-    border-radius: 6px;
-    padding: 3px 8px;
+    border-radius: 5px;
+    padding: 2px 7px;
     cursor: pointer;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
   }
   .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
@@ -658,64 +810,123 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     color: var(--green);
     border: 1px solid var(--green);
     border-radius: 999px;
-    padding: 2px 10px;
+    padding: 2px 9px;
     font-weight: 700;
-    font-size: 10.5px;
+    font-size: 10px;
     cursor: pointer;
     font-family: inherit;
   }
   .live-btn.paused { background: var(--red-soft); color: var(--red); border-color: var(--red); }
-  .clocks { color: var(--muted); font-size: 10.5px; }
+  .clocks { color: var(--muted); font-size: 10px; }
+
+  /* Session Timeline */
+  .session-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    font-size: 10px;
+  }
+  .timeline-track {
+    position: relative;
+    flex: 1;
+    height: 16px;
+    background: var(--chart-bg);
+    border: 1px solid var(--border-hi);
+    border-radius: 4px;
+    display: flex;
+    overflow: hidden;
+  }
+  .sess-seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 700;
+    color: var(--muted);
+    border-right: 1px solid rgba(255,255,255,0.08);
+    letter-spacing: 0.3px;
+  }
+  .sess-seg.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .sess-needle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: var(--gold);
+    box-shadow: 0 0 6px var(--gold);
+  }
 
   .kpi-strip {
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     gap: 6px;
-    padding: 6px 8px 0 8px;
+    padding: 5px 8px 0 8px;
   }
   .kpi-card {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 5px 10px;
+    border-radius: 6px;
+    padding: 4px 10px;
     display: flex;
     justify-content: space-between;
     align-items: center;
   }
-  .kpi-lbl { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.4px; }
-  .kpi-val { font-size: 13px; font-weight: 700; }
+  .kpi-lbl { color: var(--muted); font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .kpi-val { font-size: 12.5px; font-weight: 700; }
 
-  .grid {
+  .workspace {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px 28px 8px;
+    height: calc(100vh - 96px);
+  }
+  .main-area {
     display: grid;
     grid-template-columns: 22% 38% 18% 22%;
-    grid-template-rows: 220px 205px 210px;
+    grid-template-rows: 1fr 1fr;
     gap: 6px;
-    padding: 6px 8px 32px 8px;
-    height: calc(100vh - 82px);
+    flex: 1.95;
+    min-height: 0;
+  }
+  .bottom-area {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+    flex: 1;
+    min-height: 0;
   }
   .panel {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 7px;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+    min-height: 0;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
   }
   .p-head {
     background: var(--panel-alt);
     color: var(--text);
     border-bottom: 1px solid var(--border);
     font-weight: 700;
-    padding: 4px 9px;
+    padding: 3px 8px;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 10.5px;
-    letter-spacing: 0.4px;
+    font-size: 10px;
+    letter-spacing: 0.3px;
+    flex-shrink: 0;
   }
-  .p-tag { color: var(--accent); font-size: 10px; font-weight: 700; }
-  .p-body { padding: 7px 9px; overflow-y: auto; flex: 1; }
+  .p-tag { color: var(--accent); font-size: 9.5px; font-weight: 700; }
+  .p-body { padding: 6px 8px; overflow-y: auto; flex: 1; min-height: 0; }
   .chart-panel { grid-column: 2; grid-row: 1 / 3; }
 
   .pos { color: var(--green); }
@@ -724,39 +935,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .gld { color: var(--gold); }
   .mut { color: var(--muted); }
 
-  .pill-ok { background: var(--green-soft); color: var(--green); padding: 1px 6px; border-radius: 4px; font-weight: 700; font-size: 10px; }
-  .pill-warn { background: var(--red-soft); color: var(--red); padding: 1px 6px; border-radius: 4px; font-weight: 700; font-size: 10px; }
-  .pill-info { background: var(--accent-soft); color: var(--accent); padding: 1px 6px; border-radius: 4px; font-weight: 700; font-size: 10px; }
+  .pill-ok { background: var(--green-soft); color: var(--green); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
+  .pill-warn { background: var(--red-soft); color: var(--red); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
+  .pill-info { background: var(--accent-soft); color: var(--accent); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
+  .pill-gold { background: rgba(251, 191, 36, 0.16); color: var(--gold); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
 
-  .kv { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
-  .bar-row { margin: 5px 0; }
-  .bar-label { display: flex; justify-content: space-between; font-size: 10.5px; }
-  .bar-bg { width: 100%; height: 6px; background: rgba(255,255,255,0.06); border-radius: 999px; overflow: hidden; margin-top: 2px; }
+  .kv { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
+  .bar-row { margin: 4px 0; }
+  .bar-label { display: flex; justify-content: space-between; font-size: 10px; }
+  .bar-bg { width: 100%; height: 5px; background: rgba(255,255,255,0.06); border-radius: 999px; overflow: hidden; margin-top: 2px; }
   .bar-fill { height: 100%; background: var(--green); border-radius: 999px; transition: width 0.3s ease; }
 
-  table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
-  th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 3px; font-size: 9.5px; text-transform: uppercase; }
-  td { padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+  table { width: 100%; border-collapse: collapse; font-size: 10px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; font-size: 9px; text-transform: uppercase; }
+  td { padding: 2.5px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
   tr.clickable:hover { background: var(--accent-soft); cursor: pointer; }
 
-  .fp-row { display: grid; grid-template-columns: 52px 1fr 1fr 46px; align-items: center; gap: 4px; font-size: 9.5px; margin-bottom: 2px; }
-  .fp-sell-wrap { display: flex; justify-content: flex-end; background: rgba(255,255,255,0.04); height: 8px; border-radius: 2px; overflow: hidden; }
-  .fp-buy-wrap { display: flex; justify-content: flex-start; background: rgba(255,255,255,0.04); height: 8px; border-radius: 2px; overflow: hidden; }
+  .fp-row { display: grid; grid-template-columns: 48px 1fr 1fr 42px; align-items: center; gap: 4px; font-size: 9px; margin-bottom: 2px; }
+  .fp-sell-wrap { display: flex; justify-content: flex-end; background: rgba(255,255,255,0.04); height: 7px; border-radius: 2px; overflow: hidden; }
+  .fp-buy-wrap { display: flex; justify-content: flex-start; background: rgba(255,255,255,0.04); height: 7px; border-radius: 2px; overflow: hidden; }
   .fp-sell { background: var(--red); height: 100%; }
   .fp-buy { background: var(--green); height: 100%; }
 
   .gauges { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; text-align: center; }
-  .log-item { border-bottom: 1px solid rgba(255,255,255,0.05); padding: 3px 0; font-size: 10px; }
+  .log-item { border-bottom: 1px solid rgba(255,255,255,0.05); padding: 2.5px 0; font-size: 9.5px; }
 
   .chart-tooltip {
     position: absolute;
-    top: 8px;
-    left: 10px;
+    top: 6px;
+    left: 8px;
     background: rgba(8, 12, 20, 0.88);
     border: 1px solid var(--border-hi);
-    border-radius: 6px;
-    padding: 3px 8px;
-    font-size: 10px;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 9.5px;
     color: var(--text);
     pointer-events: none;
   }
@@ -771,8 +983,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 4px 12px;
-    font-size: 10px;
+    padding: 3px 12px;
+    font-size: 9.5px;
   }
   .fkey { color: var(--muted); }
   .fkey span {
@@ -791,7 +1003,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <div class="topbar">
   <div class="brand-wrap">
-    <div class="brand"><span class="brand-dot" id="live-dot"></span>QUANT DESK 24/5</div>
+    <div class="brand"><span class="brand-dot" id="live-dot"></span>QUANT DESK PRO</div>
     <span id="top-ticker" class="ticker-badge">BTC/USD</span>
     <span id="top-price" class="price-box pos">0.00 $</span>
   </div>
@@ -803,72 +1015,93 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="session-bar">
+  <span style="font-weight:700;color:var(--accent);">24/5 SESSION-TIMELINE (MEZ):</span>
+  <div class="timeline-track" id="session-track">
+    <div class="sess-seg" id="seg-asia" style="width:33.33%">02:00 ASIEN OVERNIGHT</div>
+    <div class="sess-seg" id="seg-eu" style="width:22.92%">10:00 EUROPA / PRE</div>
+    <div class="sess-seg" id="seg-us" style="width:27.08%">15:30 US-HAUPTBÖRSE</div>
+    <div class="sess-seg" id="seg-after" style="width:16.67%">22:00 AFTER-HOURS</div>
+    <div class="sess-needle" id="sess-needle" style="left:0%"></div>
+  </div>
+  <span id="session-countdown" class="gld" style="font-weight:700;white-space:nowrap;">Berechne...</span>
+</div>
+
 <div class="kpi-strip" id="kpi-strip"></div>
 
-<div class="grid">
-  <div class="panel">
-    <div class="p-head"><span>1) SIGNAL & STRUKTUR</span><span class="p-tag" id="p1-badge">24/5 SCAN</span></div>
-    <div class="p-body" id="panel-1"></div>
-  </div>
+<div class="workspace">
+  <div class="main-area">
+    <div class="panel">
+      <div class="p-head"><span>1) SIGNAL & STRUKTUR</span><span class="p-tag" id="p1-badge">PRO SCAN</span></div>
+      <div class="p-body" id="panel-1"></div>
+    </div>
 
-  <div class="panel chart-panel">
-    <div class="p-head">
-      <span id="p2-title">2) CHART • LIVE KERZEN</span>
-      <div>
-        <button class="tf-btn active" id="tf-15m" onclick="setTf('15m')">15M</button>
-        <button class="tf-btn" id="tf-1h" onclick="setTf('1h')">1H</button>
-        <button class="tf-btn" id="tf-4h" onclick="setTf('4h')">4H</button>
+    <div class="panel chart-panel">
+      <div class="p-head">
+        <span id="p2-title">2) CHART • LIVE KERZEN & SIGNALE</span>
+        <div>
+          <button class="tf-btn active" id="tf-15m" onclick="setTf('15m')">15M</button>
+          <button class="tf-btn" id="tf-1h" onclick="setTf('1h')">1H</button>
+          <button class="tf-btn" id="tf-4h" onclick="setTf('4h')">4H</button>
+        </div>
+      </div>
+      <div class="p-body" style="padding:3px;position:relative;">
+        <div class="chart-tooltip" id="chart-hover">Live-Kerze aktiv • Maus über Kerzen bewegen</div>
+        <canvas id="mainChart"></canvas>
       </div>
     </div>
-    <div class="p-body" style="padding:3px;position:relative;">
-      <div class="chart-tooltip" id="chart-hover">Live-Kerze aktiv • Maus über Kerzen bewegen für Details</div>
-      <canvas id="mainChart"></canvas>
+
+    <div class="panel">
+      <div class="p-head"><span>3) FOOTPRINT • BUY × SELL</span><span class="p-tag" id="p3-poc">POC</span></div>
+      <div class="p-body" id="panel-3"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>4) POSITIONEN & TÖPFE</span><span class="p-tag" id="p4-sl">ATR-SL</span></div>
+      <div class="p-body" id="panel-4"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>5) LIQUIDITÄTS-WÄNDE</span><span class="p-tag" id="p5-count">ZONEN</span></div>
+      <div class="p-body" id="panel-5"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>6) PERFORMANCE & EQUITY</span><span class="p-tag" id="p6-pnl">+0.00 %</span></div>
+      <div class="p-body" id="panel-6"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>7) TRADE-JOURNAL & HISTORIE</span><span class="p-tag" id="p7-cnt">0 TRADES</span></div>
+      <div class="p-body" id="panel-7"></div>
     </div>
   </div>
 
-  <div class="panel">
-    <div class="p-head"><span>3) FOOTPRINT • BUY × SELL</span><span class="p-tag" id="p3-poc">POC</span></div>
-    <div class="p-body" id="panel-3"></div>
-  </div>
+  <div class="bottom-area">
+    <div class="panel">
+      <div class="p-head"><span>8) 7-MÄRKTE-MATRIX</span><span class="p-tag">KLICK = FOKUS</span></div>
+      <div class="p-body" id="panel-8"></div>
+    </div>
 
-  <div class="panel">
-    <div class="p-head"><span>4) POSITIONEN & TÖPFE</span><span class="p-tag">ALPACA 24/5</span></div>
-    <div class="p-body" id="panel-4"></div>
-  </div>
+    <div class="panel">
+      <div class="p-head"><span>9) TREND & D1-FILTER</span><span class="p-tag" id="p9-score">0/100</span></div>
+      <div class="p-body" id="panel-9"></div>
+    </div>
 
-  <div class="panel">
-    <div class="p-head"><span>5) LIQUIDITÄTS-WÄNDE</span><span class="p-tag" id="p5-count">ZONEN</span></div>
-    <div class="p-body" id="panel-5"></div>
-  </div>
+    <div class="panel">
+      <div class="p-head"><span>10) ORDERFLOW & SPREAD</span><span class="p-tag">1H / 4H / 24H</span></div>
+      <div class="p-body" id="panel-10"></div>
+    </div>
 
-  <div class="panel">
-    <div class="p-head"><span>6) PERFORMANCE & EQUITY</span><span class="p-tag" id="p6-pnl">+0.00 %</span></div>
-    <div class="p-body" id="panel-6"></div>
-  </div>
+    <div class="panel">
+      <div class="p-head"><span>11) MAKRO & SESSION</span><span class="p-tag" id="p11-bias">AKTIV</span></div>
+      <div class="p-body" id="panel-11"></div>
+    </div>
 
-  <div class="panel">
-    <div class="p-head"><span>7) 7-MÄRKTE-MATRIX (21 TÖPFE)</span><span class="p-tag">KLICK = FOKUS</span></div>
-    <div class="p-body" id="panel-8"></div>
-  </div>
-
-  <div class="panel">
-    <div class="p-head"><span>8) TREND-TREIBER</span><span class="p-tag" id="p9-score">0/100</span></div>
-    <div class="p-body" id="panel-9"></div>
-  </div>
-
-  <div class="panel">
-    <div class="p-head"><span>9) MOMENTUM & ORDERFLOW</span><span class="p-tag">1H / 4H / 24H</span></div>
-    <div class="p-body" id="panel-10"></div>
-  </div>
-
-  <div class="panel">
-    <div class="p-head"><span>10) MAKRO & 24/5 SESSION</span><span class="p-tag" id="p11-bias">AKTIV</span></div>
-    <div class="p-body" id="panel-11"></div>
-  </div>
-
-  <div class="panel">
-    <div class="p-head"><span>11) LIVE-EREIGNISSE</span><span class="p-tag">NEUESTE OBEN</span></div>
-    <div class="p-body" id="panel-12"></div>
+    <div class="panel">
+      <div class="p-head"><span>12) LIVE-EREIGNISSE</span><span class="p-tag">NEUESTE OBEN</span></div>
+      <div class="p-body" id="panel-12"></div>
+    </div>
   </div>
 </div>
 
@@ -965,6 +1198,40 @@ function fmt(n, d=2) {
   return Number(n).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
 }
 
+function updateSessionTimeline() {
+  const now = new Date();
+  const deStr = now.toLocaleTimeString('en-GB', {timeZone: 'Europe/Berlin', hour12: false});
+  const [hh, mm] = deStr.split(':').map(Number);
+  const minsSince02 = ((hh * 60 + mm) - 120 + 1440) % 1440;
+  const pct = (minsSince02 / 1440) * 100;
+  document.getElementById('sess-needle').style.left = `${pct.toFixed(2)}%`;
+
+  ['seg-asia', 'seg-eu', 'seg-us', 'seg-after'].forEach(id => document.getElementById(id).classList.remove('active'));
+  let nextTargetMins = 480;
+  let nextLabel = '10:00 Europa / Pre';
+  if (minsSince02 < 480) {
+    document.getElementById('seg-asia').classList.add('active');
+    nextTargetMins = 480;
+    nextLabel = '10:00 Europa / Pre';
+  } else if (minsSince02 < 810) {
+    document.getElementById('seg-eu').classList.add('active');
+    nextTargetMins = 810;
+    nextLabel = '15:30 US-Hauptbörse';
+  } else if (minsSince02 < 1200) {
+    document.getElementById('seg-us').classList.add('active');
+    nextTargetMins = 1200;
+    nextLabel = '22:00 After-Hours';
+  } else {
+    document.getElementById('seg-after').classList.add('active');
+    nextTargetMins = 1440;
+    nextLabel = '02:00 Asien Overnight';
+  }
+  const rem = nextTargetMins - minsSince02;
+  const rH = Math.floor(rem / 60);
+  const rM = rem % 60;
+  document.getElementById('session-countdown').textContent = `Nächster Wechsel: ${nextLabel} (in ${rH}h ${String(rM).padStart(2, '0')}m)`;
+}
+
 function updateClocksAndStream() {
   const now = new Date();
   const zones = [['TOK','Asia/Tokyo'],['FRA','Europe/Berlin'],['LON','Europe/London'],['NY','America/New_York']];
@@ -972,6 +1239,8 @@ function updateClocksAndStream() {
     const t = now.toLocaleTimeString('de-DE', {timeZone: tz, hour:'2-digit', minute:'2-digit', second:'2-digit'});
     return `${lbl} <b>${t}</b>`;
   }).join(' • ');
+
+  updateSessionTimeline();
 
   if (liveStream && !isFetching) {
     countdown -= 1;
@@ -1017,14 +1286,14 @@ function gaugeSvg(val, label, sub, color) {
   const angle = -90 + (pct / 100) * 180;
   return `
     <div>
-      <svg viewBox="0 0 100 58" width="84" height="48">
+      <svg viewBox="0 0 100 58" width="76" height="44">
         <path d="M12,50 A38,38 0 0,1 88,50" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="7" stroke-linecap="round"/>
         <path d="M12,50 A38,38 0 0,1 88,50" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round" stroke-dasharray="${pct * 1.19} 200"/>
         <line x1="50" y1="50" x2="50" y2="20" stroke="#f8fafc" stroke-width="2" stroke-linecap="round" transform="rotate(${angle} 50 50)"/>
         <circle cx="50" cy="50" r="3" fill="${color}"/>
       </svg>
-      <div style="font-weight:700;color:${color};font-size:11px">${label}</div>
-      <div class="mut" style="font-size:9.5px">${sub}</div>
+      <div style="font-weight:700;color:${color};font-size:10.5px">${label}</div>
+      <div class="mut" style="font-size:9px">${sub}</div>
     </div>`;
 }
 
@@ -1045,24 +1314,25 @@ function renderChart(m) {
   const candles = (m.kerzen_tf && m.kerzen_tf[activeTf]) ? m.kerzen_tf[activeTf] : [];
   if (!candles || candles.length === 0) return;
 
-  const padR = 66, padT = 28, padB = 16;
+  const padR = 66, padT = 26, padB = 14;
   const priceH = (H - padT - padB) * 0.74;
-  const deltaTop = padT + priceH + 10;
+  const deltaTop = padT + priceH + 8;
   const deltaH = (H - padT - padB) * 0.21;
 
   let minP = Math.min(...candles.map(c => c.l), m.kurs);
   let maxP = Math.max(...candles.map(c => c.h), m.kurs);
-  if (m.min_sl && m.min_sl >= minP * 0.96) minP = Math.min(minP, m.min_sl);
+  if (m.min_sl && m.min_sl >= minP * 0.94) minP = Math.min(minP, m.min_sl);
+  if (m.tp_target && m.tp_target <= maxP * 1.06) maxP = Math.max(maxP, m.tp_target);
   const rangeP = (maxP - minP) || (m.kurs * 0.002);
-  minP -= rangeP * 0.06;
-  maxP += rangeP * 0.06;
+  minP -= rangeP * 0.07;
+  maxP += rangeP * 0.07;
 
   const yOf = p => padT + priceH - ((p - minP) / (maxP - minP)) * priceH;
   const stepX = (W - padR - 14) / candles.length;
 
   ctx.strokeStyle = 'rgba(255,255,255,0.05)';
   ctx.lineWidth = 1;
-  ctx.font = '10px Inter, sans-serif';
+  ctx.font = '9.5px Inter, sans-serif';
   for (let i = 0; i <= 5; i++) {
     const p = minP + (i / 5) * (maxP - minP);
     const y = yOf(p);
@@ -1077,7 +1347,8 @@ function renderChart(m) {
     {p: m.val, col: t.green, lbl: 'VAL'},
   ];
   if (m.avg_entry) levels.push({p: m.avg_entry, col: t.accent, lbl: 'ENTRY'});
-  if (m.min_sl) levels.push({p: m.min_sl, col: t.red, lbl: 'SL 2.5%'});
+  if (m.tp_target) levels.push({p: m.tp_target, col: t.green, lbl: 'TP +2%'});
+  if (m.min_sl) levels.push({p: m.min_sl, col: t.red, lbl: m.be_safe ? 'BE-STOP' : `ATR-SL ${m.dyn_sl_pct}%`});
 
   levels.forEach(lv => {
     if (lv.p < minP || lv.p > maxP) return;
@@ -1088,7 +1359,7 @@ function renderChart(m) {
     ctx.beginPath(); ctx.moveTo(8, y); ctx.lineTo(W - padR, y); ctx.stroke();
     ctx.restore();
     ctx.fillStyle = lv.col;
-    ctx.font = 'bold 9.5px Inter, sans-serif';
+    ctx.font = 'bold 9px Inter, sans-serif';
     ctx.fillText(lv.lbl, 10, y - 3);
   });
 
@@ -1114,6 +1385,30 @@ function renderChart(m) {
     const yO = yOf(c.o), yC = yOf(c.c);
     const bw = Math.max(2.5, stepX * 0.64);
     ctx.fillRect(x - bw / 2, Math.min(yO, yC), bw, Math.max(2, Math.abs(yC - yO)));
+
+    // BUY / SELL / TP Marker direkt an der Kerze zeichnen
+    if (c.markers && c.markers.length > 0) {
+      c.markers.forEach((mk, mIdx) => {
+        const isBuy = mk.typ === 'BUY';
+        const mCol = isBuy ? t.green : (mk.typ === 'TP' ? t.gold : t.red);
+        const yBase = isBuy ? yOf(c.l) + 10 + mIdx * 13 : yOf(c.h) - 10 - mIdx * 13;
+        ctx.fillStyle = mCol;
+        ctx.beginPath();
+        if (isBuy) {
+          ctx.moveTo(x, yBase - 6);
+          ctx.lineTo(x - 4.5, yBase + 2);
+          ctx.lineTo(x + 4.5, yBase + 2);
+        } else {
+          ctx.moveTo(x, yBase + 6);
+          ctx.lineTo(x - 4.5, yBase - 2);
+          ctx.lineTo(x + 4.5, yBase - 2);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.font = 'bold 8.5px Inter, sans-serif';
+        ctx.fillText(mk.typ, x - 9, isBuy ? yBase + 10 : yBase - 5);
+      });
+    }
 
     if (idx === candles.length - 1) {
       ctx.beginPath();
@@ -1163,12 +1458,13 @@ function renderChart(m) {
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.35)';
     ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, H - padB); ctx.stroke();
     ctx.restore();
+    const mkTxt = (hc.markers && hc.markers.length) ? ` • ${hc.markers.map(x => x.label).join(', ')}` : '';
     document.getElementById('chart-hover').innerHTML =
-      `<b>${hc.t}</b> • O: ${fmt(hc.o)} | H: ${fmt(hc.h)} | L: ${fmt(hc.l)} | C: <b>${fmt(hc.c)}</b>`;
+      `<b>${hc.t}</b> • O: ${fmt(hc.o)} | H: ${fmt(hc.h)} | L: ${fmt(hc.l)} | C: <b>${fmt(hc.c)}</b>${mkTxt}`;
   } else {
     const lastC = candles[candles.length - 1];
     document.getElementById('chart-hover').innerHTML =
-      `<b>LIVE (${activeTf.toUpperCase()})</b> • Open: ${fmt(lastC.o)} | High: ${fmt(lastC.h)} | Low: ${fmt(lastC.l)} | Kurs: <b>${fmt(m.kurs)} $</b>`;
+      `<b>LIVE (${activeTf.toUpperCase()})</b> • O: ${fmt(lastC.o)} | H: ${fmt(lastC.h)} | L: ${fmt(lastC.l)} | Kurs: <b>${fmt(m.kurs)} $</b>`;
   }
 }
 
@@ -1194,23 +1490,20 @@ function renderAll() {
   }
   lastPriceMap[activeSym] = m.kurs;
 
-  document.getElementById('p2-title').textContent = `2) CHART • ${m.symbol} • LIVE KERZEN`;
-  document.getElementById('stand-info').textContent = `Live-Tick #${tickCount}: ${DATA.stand} • ${DATA.sync_status}`;
+  document.getElementById('p2-title').textContent = `2) CHART • ${m.symbol} • LIVE KERZEN & SIGNALE`;
+  document.getElementById('stand-info').textContent = `Tick #${tickCount}: ${DATA.stand} • Cloud: ${DATA.cloud_stand} • ${DATA.sync_status}`;
 
   const pocDiff = ((m.kurs - m.poc) / m.poc) * 100;
   const badgeCls = m.vp_ok && m.makro_ok && m.spread_ok ? 'pill-ok' : 'pill-info';
   document.getElementById('panel-1').innerHTML = `
     <div class="kv"><span class="mut">STATUS</span><span class="${badgeCls}">${m.signal_status}</span></div>
-    <div class="kv"><span class="mut">TREND (SMA100)</span><span class="${m.kurs > m.sma100 ? 'pos' : 'neg'}" style="font-weight:700">${m.kurs > m.sma100 ? 'BULLISH ▲' : 'BEARISH ▼'} (${fmt(m.sma100)})</span></div>
-    <div class="mut" style="margin:4px 0 7px 0;font-size:10.5px;">${m.diagnose}</div>
-    <div class="bar-row"><div class="bar-label"><span>Delta-Kaufdruck</span><span class="${m.delta > 0 ? 'pos' : 'neg'}" style="font-weight:700">${m.delta > 0 ? 'POSITIV' : 'NEGATIV'}</span></div>
-      <div class="bar-bg"><div class="bar-fill" style="width:${m.delta > 0 ? 86 : 24}%;background:${m.delta > 0 ? t.green : t.red}"></div></div></div>
-    <div class="bar-row"><div class="bar-label"><span>Absorption (4h)</span><span class="acc" style="font-weight:700">${m.absorption_pct} %</span></div>
-      <div class="bar-bg"><div class="bar-fill" style="width:${m.absorption_pct}%;background:${t.accent}"></div></div></div>
+    <div class="kv"><span class="mut">D1-TREND (EMA21)</span><span class="${m.daily_trend_ok ? 'pos' : 'neg'}" style="font-weight:700">${m.daily_trend_ok ? 'BULL ▲' : 'BEAR ▼'} (${fmt(m.daily_ema21)})</span></div>
+    <div class="kv"><span class="mut">4H-TREND (SMA100)</span><span class="${m.kurs > m.sma100 ? 'pos' : 'neg'}" style="font-weight:700">${m.kurs > m.sma100 ? 'BULL ▲' : 'BEAR ▼'} (${fmt(m.sma100)})</span></div>
+    <div class="mut" style="margin:3px 0 5px 0;font-size:10px;">${m.diagnose}</div>
+    <div class="bar-row"><div class="bar-label"><span>Delta & Absorption</span><span class="acc" style="font-weight:700">${m.delta > 0 ? '+' : ''}${Math.round(m.delta)} | ${m.absorption_pct}%</span></div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${m.absorption_pct}%;background:${m.delta > 0 ? t.green : t.red}"></div></div></div>
     <div class="bar-row"><div class="bar-label"><span>vPOC-Abstand</span><span class="${pocDiff >= 0 ? 'pos' : 'neg'}" style="font-weight:700">${pocDiff >= 0 ? '+' : ''}${fmt(pocDiff)} %</span></div>
       <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, Math.max(12, 50 + pocDiff * 15))}%;background:${t.gold}"></div></div></div>
-    <div class="bar-row"><div class="bar-label"><span>Live-Spread (Max 0,20%)</span><span class="${m.spread_ok ? 'pos' : 'neg'}" style="font-weight:700">${fmt(m.spread_pct, 2)} %</span></div>
-      <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, (m.spread_pct / 0.25) * 100)}%;background:${m.spread_ok ? t.green : t.red}"></div></div></div>
   `;
 
   document.getElementById('p3-poc').textContent = `POC ${fmt(m.poc)}`;
@@ -1228,18 +1521,19 @@ function renderAll() {
     </div>`;
   }).join('');
 
+  document.getElementById('p4-sl').textContent = `ATR-SL ${m.dyn_sl_pct}%`;
   const bucketRows = m.buckets.map(b => {
     if (b.status === 'INVESTIERT') {
-      return `<tr><td>${b.name}</td><td><span class="pill-ok">LONG</span></td><td>SL ${fmt(b.sl)}</td><td class="${b.pnl >= 0 ? 'pos' : 'neg'}" style="font-weight:700">${b.pnl >= 0 ? '+' : ''}${fmt(b.pnl)} $</td></tr>`;
+      const beTag = b.be_safe ? `<span class="pill-gold">BE</span> ` : '';
+      return `<tr><td>${b.name}</td><td>${beTag}<span class="pill-ok">LONG</span></td><td>SL ${fmt(b.sl)}</td><td class="${b.pnl >= 0 ? 'pos' : 'neg'}" style="font-weight:700">${b.pnl >= 0 ? '+' : ''}${fmt(b.pnl)} $</td></tr>`;
     }
     return `<tr><td>${b.name}</td><td class="mut">CASH</td><td>${fmt(b.cash)} $</td><td class="mut">0,00 $</td></tr>`;
   }).join('');
 
   document.getElementById('panel-4').innerHTML = `
-    <div class="kv"><span class="mut">MODUS</span><span class="pill-ok">24/7 + 24/5 LIVE</span></div>
-    <div class="kv"><span class="mut">BUDGET-GESAMT</span><span style="font-weight:700">${fmt(DATA.gesamt_wert)} $</span></div>
+    <div class="kv"><span class="mut">MODUS</span><span class="pill-ok">ATR +50% TP +BE</span></div>
     <div class="kv"><span class="mut">FREIES CASH</span><span class="acc" style="font-weight:700">${fmt(DATA.gesamt_cash)} $</span></div>
-    <div style="margin:6px 0 4px 0;color:var(--accent);font-weight:700;font-size:10px;">STRATEGIE-TÖPFE (${m.symbol}):</div>
+    <div style="margin:4px 0 3px 0;color:var(--accent);font-weight:700;font-size:9.5px;">TÖPFE (${m.symbol}):</div>
     <table><tr><th>Strategie</th><th>Status</th><th>SL / Cash</th><th>PnL</th></tr>${bucketRows}</table>
   `;
 
@@ -1262,10 +1556,10 @@ function renderAll() {
   const minE = Math.min(...eq) * 0.999, maxE = Math.max(...eq) * 1.001;
   const pts = eq.map((v, i) => {
     const x = (i / Math.max(1, eq.length - 1)) * 280;
-    const y = 76 - ((v - minE) / ((maxE - minE) || 1)) * 66;
+    const y = 70 - ((v - minE) / ((maxE - minE) || 1)) * 60;
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   }).join(' ');
-  const areaPts = `0,82 ${pts} 280,82`;
+  const areaPts = `0,76 ${pts} 280,76`;
 
   document.getElementById('panel-6').innerHTML = `
     <div class="gauges">
@@ -1273,7 +1567,7 @@ function renderAll() {
       ${gaugeSvg(DATA.auslastung_pct, `${DATA.auslastung_pct}%`, 'Auslastung', t.accent)}
       ${gaugeSvg(m.treiber_score, `${m.treiber_score}%`, 'Setup-Score', t.gold)}
     </div>
-    <svg viewBox="0 0 280 84" style="width:100%;height:78px;margin-top:4px;background:var(--chart-bg);border:1px solid var(--border);border-radius:6px;">
+    <svg viewBox="0 0 280 78" style="width:100%;height:66px;margin-top:3px;background:var(--chart-bg);border:1px solid var(--border);border-radius:5px;">
       <defs>
         <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="${t.green}" stop-opacity="0.32"/>
@@ -1285,16 +1579,41 @@ function renderAll() {
     </svg>
   `;
 
+  document.getElementById('p7-cnt').textContent = `${DATA.journal.length} TRADES`;
+  if (DATA.journal.length === 0) {
+    document.getElementById('panel-7').innerHTML = `
+      <div class="mut" style="padding:6px 0;">Noch keine abgeschlossenen Trades im Journal. Sobald der Bot einen Trade schließt oder ab <b>+2,0 %</b> einen 50-%-Teilgewinn mitnimmt, erscheint er hier live.</div>
+    `;
+  } else {
+    document.getElementById('panel-7').innerHTML = `
+      <table>
+        <tr><th>Zeit</th><th>Markt</th><th>Exit</th><th>Grund</th><th>PnL</th></tr>
+        ${DATA.journal.map(j => {
+          const pCls = j.pnl_usd >= 0 ? 'pos' : 'neg';
+          const tagHtml = j.tag === 'TP' ? `<span class="pill-gold">TP</span>` : `<span class="${j.pnl_usd>=0?'pill-ok':'pill-warn'}">${j.symbol}</span>`;
+          return `<tr>
+            <td class="mut">${j.zeit}</td>
+            <td>${tagHtml}</td>
+            <td>${fmt(j.ausstieg)}</td>
+            <td class="mut" title="${j.grund}">${j.grund.slice(0, 14)}</td>
+            <td class="${pCls}" style="font-weight:700">${j.pnl_usd >= 0 ? '+' : ''}${fmt(j.pnl_usd)}</td>
+          </tr>`;
+        }).join('')}
+      </table>
+    `;
+  }
+
   document.getElementById('panel-8').innerHTML = `
     <table>
-      <tr><th>Markt</th><th>Kurs</th><th>POC</th><th>Pos</th><th>PnL</th></tr>
+      <tr><th>Markt</th><th>Kurs</th><th>D1/POC</th><th>Pos</th><th>PnL</th></tr>
       ${SYMBOLS.map(s => {
         const it = DATA.maerkte[s];
         const isAct = s === activeSym;
+        const okAll = it.daily_trend_ok && (it.kurs > it.poc);
         return `<tr class="clickable" style="${isAct ? 'background:var(--accent-soft)' : ''}" onclick="selectAsset('${s}')">
           <td style="font-weight:700;color:${isAct ? 'var(--accent)' : 'var(--text)'}">${s}</td>
           <td>${fmt(it.kurs)}</td>
-          <td class="${it.kurs > it.poc ? 'pos' : 'neg'}">${it.kurs > it.poc ? '>' : '<='} POC</td>
+          <td class="${okAll ? 'pos' : 'neg'}">${okAll ? 'OK ▲' : 'WAIT'}</td>
           <td class="acc" style="font-weight:600">${it.aktive_pos}/3</td>
           <td class="${it.sym_pnl >= 0 ? 'pos' : 'neg'}" style="font-weight:600">${it.sym_pnl >= 0 ? '+' : ''}${fmt(it.sym_pnl)}</td>
         </tr>`;
@@ -1304,43 +1623,45 @@ function renderAll() {
 
   document.getElementById('p9-score').textContent = `${m.treiber_score}/100`;
   document.getElementById('panel-9').innerHTML = `
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
-      ${gaugeSvg(m.treiber_score, m.treiber_score >= 75 ? 'STARK' : 'NEUTRAL', `${m.symbol}`, m.treiber_score >= 75 ? t.green : t.gold)}
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+      ${gaugeSvg(m.treiber_score, m.treiber_score >= 70 ? 'STARK' : 'NEUTRAL', `${m.symbol}`, m.treiber_score >= 70 ? t.green : t.gold)}
       <div style="flex:1">
+        <div class="kv"><span class="mut">D1 EMA21</span><span class="${m.daily_trend_ok ? 'pos' : 'neg'}" style="font-weight:700">${m.daily_trend_ok ? 'ÜBER' : 'UNTER'}</span></div>
         <div class="kv"><span class="mut">EMA 9/21</span><span class="${m.ema9 > m.ema21 ? 'pos' : 'neg'}" style="font-weight:700">${m.ema9 > m.ema21 ? 'BULL' : 'BEAR'}</span></div>
         <div class="kv"><span class="mut">RSI (14)</span><span class="acc" style="font-weight:700">${m.rsi}</span></div>
-        <div class="kv"><span class="mut">Rel. Vol</span><span class="gld" style="font-weight:700">${m.rel_vol}x</span></div>
       </div>
     </div>
     <table>
-      <tr><th>Zeitraum</th><th>1H</th><th>4H</th><th>24H</th></tr>
-      <tr><td>Kurs Δ</td><td class="${m.chg_1h>=0?'pos':'neg'}">${m.chg_1h}%</td><td class="${m.chg_4h>=0?'pos':'neg'}">${m.chg_4h}%</td><td class="${m.chg_24h>=0?'pos':'neg'}">${m.chg_24h}%</td></tr>
-      <tr><td>VAH / VAL</td><td colspan="3" class="mut">${fmt(m.vah)} $ / ${fmt(m.val)} $</td></tr>
+      <tr><th>1H</th><th>4H</th><th>24H</th><th>ATR-SL</th></tr>
+      <tr>
+        <td class="${m.chg_1h>=0?'pos':'neg'}">${m.chg_1h}%</td>
+        <td class="${m.chg_4h>=0?'pos':'neg'}">${m.chg_4h}%</td>
+        <td class="${m.chg_24h>=0?'pos':'neg'}">${m.chg_24h}%</td>
+        <td class="gld" style="font-weight:700">${m.dyn_sl_pct}%</td>
+      </tr>
     </table>
   `;
 
   document.getElementById('panel-10').innerHTML = `
     <table>
-      <tr><th>Metrik</th><th>Wert</th><th>Signal</th></tr>
-      <tr><td>4H Delta</td><td class="${m.delta>=0?'pos':'neg'}" style="font-weight:700">${m.delta>=0?'+':''}${Math.round(m.delta)}</td><td>${m.delta>=0?'Käufer aktiv':'Verkäufer'}</td></tr>
+      <tr><th>Metrik</th><th>Wert</th><th>Status</th></tr>
+      <tr><td>4H Delta</td><td class="${m.delta>=0?'pos':'neg'}" style="font-weight:700">${m.delta>=0?'+':''}${Math.round(m.delta)}</td><td>${m.delta>=0?'Käufer':'Verkäufer'}</td></tr>
       <tr><td>Absorption</td><td class="acc" style="font-weight:700">${m.absorption_pct} %</td><td>${m.absorption_pct>=60?'Stark':'Moderat'}</td></tr>
-      <tr><td>Spread Live</td><td class="${m.spread_ok?'pos':'neg'}" style="font-weight:700">${fmt(m.spread_pct, 2)} %</td><td>${m.spread_ok?'Order frei':'Zu breit'}</td></tr>
-      <tr><td>Nächste Wand</td><td class="gld">+${fmt(m.naechste_wid_pct)} %</td><td>${m.naechste_wid_pct>0.45?'Frei':'Nah'}</td></tr>
-      <tr><td>BB-Lower</td><td>${fmt(m.bb_low)} $</td><td class="mut">Rebound-Zone</td></tr>
+      <tr><td>Spread Live</td><td class="${m.spread_ok?'pos':'neg'}" style="font-weight:700">${fmt(m.spread_pct, 2)} %</td><td>${m.spread_ok?'Frei':'Breit'}</td></tr>
+      <tr><td>Wand-Abst.</td><td class="gld">+${fmt(m.naechste_wid_pct)} %</td><td>${m.naechste_wid_pct>0.45?'Frei':'Nah'}</td></tr>
     </table>
   `;
 
   document.getElementById('p11-bias').textContent = DATA.session_24_5_aktiv ? '24/5 AKTIV' : 'WOCHENENDE';
   document.getElementById('panel-11').innerHTML = `
-    <div class="kv"><span class="mut">AKTIVE SESSION</span><span class="acc" style="font-weight:700">${DATA.session_name}</span></div>
-    <div class="kv"><span class="mut">US-DOLLAR (DXY)</span><span style="font-weight:700">${DATA.dxy.kurs} (SMA50 ${DATA.dxy.sma50})</span></div>
+    <div class="kv"><span class="mut">SESSION</span><span class="acc" style="font-weight:700">${DATA.session_name}</span></div>
+    <div class="kv"><span class="mut">DXY / SMA50</span><span style="font-weight:700">${DATA.dxy.kurs} / ${DATA.dxy.sma50}</span></div>
     <div class="kv"><span class="mut">GOLD / SILBER</span><span class="${DATA.dxy.makro_ok && DATA.session_24_5_aktiv ? 'pos' : 'neg'}" style="font-weight:700">${DATA.dxy.makro_ok && DATA.session_24_5_aktiv ? '24/5 AKTIV' : 'PAUSIERT'}</span></div>
-    <div class="kv"><span class="mut">US TECH (24/5)</span><span class="${DATA.session_24_5_aktiv ? 'pos' : 'neg'}" style="font-weight:700">NVDA • QQQM</span></div>
-    <div class="kv"><span class="mut">KRYPTO (24/7)</span><span class="pos" style="font-weight:700">BTC • ETH • SOL</span></div>
+    <div class="kv"><span class="mut">TECH / KRYPTO</span><span class="pos" style="font-weight:700">24/5 • 24/7</span></div>
   `;
 
   document.getElementById('panel-12').innerHTML = DATA.ereignisse.map(e => {
-    const col = e.typ === 'PROFIT' ? 'pos' : (e.typ === 'STOP' ? 'neg' : (e.typ === 'SCAN' ? 'acc' : 'gld'));
+    const col = (e.typ === 'PROFIT' || e.typ === 'TP') ? 'pos' : (e.typ === 'STOP' ? 'neg' : (e.typ === 'SCAN' ? 'acc' : 'gld'));
     return `<div class="log-item"><span class="mut">${e.zeit}</span> <span class="${col}" style="font-weight:700">[${e.typ}]</span> ${e.text}</div>`;
   }).join('');
 
@@ -1373,7 +1694,7 @@ mainCanvas.addEventListener('mouseleave', () => {
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'F1') { e.preventDefault(); alert('QUANT DESK 24/5 Shortcuts:\nF2: EMA 9/21 ein/aus\nF3: Nächster Markt\nF4: Zeitrahmen (15M / 1H / 4H)\nF7: Farb-Theme wechseln\nF9: Live-Stream (3s) pausieren/fortsetzen'); }
+  if (e.key === 'F1') { e.preventDefault(); alert('QUANT DESK PRO Shortcuts:\nF2: EMA 9/21 ein/aus\nF3: Nächster Markt\nF4: Zeitrahmen (15M / 1H / 4H)\nF7: Farb-Theme wechseln\nF9: Live-Stream (3s) pausieren/fortsetzen'); }
   if (e.key === 'F2') { e.preventDefault(); showEmas = !showEmas; renderChart(DATA.maerkte[activeSym]); }
   if (e.key === 'F3') { e.preventDefault(); const idx = (SYMBOLS.indexOf(activeSym) + 1) % SYMBOLS.length; selectAsset(SYMBOLS[idx]); }
   if (e.key === 'F4') { e.preventDefault(); const order = ['15m', '1h', '4h']; setTf(order[(order.indexOf(activeTf) + 1) % order.length]); }
@@ -1421,7 +1742,7 @@ class LiveTerminalHandler(BaseHTTPRequestHandler):
 
 def starte_live_server():
     url = f"http://{HOST}:{PORT}"
-    print(f"QUANT DESK 24/5 Live-Server startet auf {url} (3s Tick + Overnight Bid/Ask + Pre/Post-Kerzen)...")
+    print(f"QUANT DESK PRO Live-Server startet auf {url} (12 Panels + Session-Timeline + Trade-Marker)...")
     server = ThreadingHTTPServer((HOST, PORT), LiveTerminalHandler)
     threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
