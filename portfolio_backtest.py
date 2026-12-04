@@ -22,10 +22,16 @@ ASSETS = {
     "SLV": {"yf_ticker": "SLV", "anteil": 0.10, "dxy_filter": True, "is_crypto": False},
 }
 
-STRATEGIE_GEWICHTUNG = {
+GEWICHTUNG_S6 = {
     "Fast EMA (9/21)": 0.50,
     "RSI Momentum": 0.30,
     "Bollinger Rebound": 0.20,
+}
+
+GEWICHTUNG_S7 = {
+    "Fast EMA (9/21)": 0.20,
+    "RSI Momentum": 0.35,
+    "Bollinger Rebound": 0.45,
 }
 
 
@@ -43,16 +49,16 @@ def berechne_atr_serie(df: pd.DataFrame, n: int = 14) -> pd.Series:
     return (tr.rolling(n).mean() / df["Close"]).fillna(ZIEL_ATR_PCT)
 
 
-def ziel_gewichtung() -> dict[str, float]:
+def ziel_gewichtung(strat_gewichtung: dict[str, float]) -> dict[str, float]:
     gewichte = {}
     for sym, cfg in ASSETS.items():
-        for strat, anteil in STRATEGIE_GEWICHTUNG.items():
+        for strat, anteil in strat_gewichtung.items():
             gewichte[f"{sym} | {strat}"] = cfg["anteil"] * anteil
     return gewichte
 
 
 def lade_backtest_daten() -> dict[str, pd.DataFrame]:
-    print("Lade 90-Tage-Marktdaten & US-Dollar-Index (DXY) für Stufe-6-Test...")
+    print("Lade 90-Tage-Marktdaten & US-Dollar-Index (DXY) für Stufe-7-Gewichtungstest...")
     dxy_raw = yf.Ticker("DX-Y.NYB").history(period="180d", interval="1d")["Close"].dropna()
     dxy_raw.index = dxy_raw.index.tz_localize(None)
     dxy_sma50 = dxy_raw.rolling(50).mean()
@@ -91,16 +97,15 @@ def lade_backtest_daten() -> dict[str, pd.DataFrame]:
     return daten_map
 
 
-def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], modus: str) -> dict:
-    """
-    modus:
-      - 'stufe2': Aktueller Live-Stand (ATR 2.0x [1,5-4,5%], 50% TP ab +2,0%, D1-Filter)
-      - 'stufe6': Stufe 2 + Pullback-Bremse (2 Kerzen über EMA21) + Bollinger ohne POC-Bremse
-    """
+def simuliere_portfolio(
+    daten_map: dict[str, pd.DataFrame],
+    strat_gewichtung: dict[str, float],
+    mit_ema_pullback: bool = True,
+) -> dict:
     atr_mult, min_sl, max_sl = 2.0, 0.015, 0.045
     tp_trigger, tp_anteil = 0.020, 0.50
 
-    gewichte = ziel_gewichtung()
+    gewichte = ziel_gewichtung(strat_gewichtung)
     buckets = {
         k: {"cash": round(STARTKAPITAL * w, 2), "pos": None, "trades": 0}
         for k, w in gewichte.items()
@@ -145,37 +150,23 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], modus: str) -> dict:
             basis_filter = poc_ok and delta_ok and d1_ok and makro_ok
 
             ema_cross = (prev["EMA9"] <= prev["EMA21"]) and (row["EMA9"] > row["EMA21"])
-
-            if modus == "stufe2":
-                ema_pullback = (
-                    c_p > row["SMA100"]
-                    and row["EMA9"] > row["EMA21"]
-                    and prev["Close"] <= prev["EMA21"]
-                    and c_p > row["EMA21"]
-                )
-                bb_kauf = (
-                    (c_p > row["SMA100"])
-                    and (prev["Close"] <= prev["BB_LOW"])
-                    and (c_p > row["BB_LOW"])
-                    and basis_filter
-                )
-            else:  # stufe6
-                ema_pullback = (
-                    c_p > row["SMA100"]
-                    and row["EMA9"] > row["EMA21"]
-                    and row["EMA9"] > prev["EMA9"]
-                    and prev2["Close"] <= prev2["EMA21"]
-                    and prev["Close"] > prev["EMA21"]
-                    and c_p > row["EMA21"]
-                )
-                bb_kauf = (
-                    (c_p > row["SMA100"])
-                    and (prev["Close"] <= prev["BB_LOW"])
-                    and (c_p > row["BB_LOW"])
-                    and delta_ok
-                    and d1_ok
-                    and makro_ok
-                )
+            ema_pullback = (
+                mit_ema_pullback
+                and c_p > row["SMA100"]
+                and row["EMA9"] > row["EMA21"]
+                and row["EMA9"] > prev["EMA9"]
+                and prev2["Close"] <= prev2["EMA21"]
+                and prev["Close"] > prev["EMA21"]
+                and c_p > row["EMA21"]
+            )
+            bb_kauf = (
+                (c_p > row["SMA100"])
+                and (prev["Close"] <= prev["BB_LOW"])
+                and (c_p > row["BB_LOW"])
+                and delta_ok
+                and d1_ok
+                and makro_ok
+            )
 
             strat_signale = {
                 "Fast EMA (9/21)": (
@@ -326,42 +317,42 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], modus: str) -> dict:
     }
 
 
-def schreibe_vergleichs_html(s2: dict, s6: dict):
-    s2_vals = json.dumps([x[1] for x in s2["equity"]])
+def schreibe_vergleichs_html(s6: dict, s7a: dict, s7b: dict):
     s6_vals = json.dumps([x[1] for x in s6["equity"]])
+    s7a_vals = json.dumps([x[1] for x in s7a["equity"]])
+    s7b_vals = json.dumps([x[1] for x in s7b["equity"]])
 
     html = f"""<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<title>90-Tage Backtest: Stufe 2 vs. Stufe 6</title>
+<title>90-Tage Backtest: Stufe 6 vs. Stufe 7A / 7B</title>
 <style>
   body {{ background:#080c14; color:#f1f5f9; font-family:Inter,system-ui,sans-serif; padding:24px; }}
   h1 {{ color:#38bdf8; margin-bottom:6px; }}
-  .grid {{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:16px 0; }}
+  .grid {{ display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin:16px 0; }}
   .card {{ background:#0e1522; border:1px solid #1e293b; border-radius:8px; padding:12px; }}
   .lbl {{ color:#94a3b8; font-size:12px; }}
-  .val {{ font-size:20px; font-weight:700; margin-top:4px; color:#10b981; }}
+  .val {{ font-size:20px; font-weight:700; margin-top:4px; }}
   canvas {{ width:100%; height:420px; background:#070b12; border:1px solid #1e293b; border-radius:8px; }}
 </style>
 </head>
 <body>
   <h1>90-Tage Portfolio-Backtest (90.000 $ Startkapital • inkl. 0,05 % Gebühren)</h1>
-  <div style="color:#94a3b8;">Grün = Stufe 6 (2-Kerzen Pullback-Bremse + Bollinger Rebound aktiv) | Grau = Stufe 2</div>
+  <div style="color:#94a3b8;">Grau = Stufe 6 (50/30/20) | Blau = Stufe 7A (20/35/45) | Grün = Stufe 7B (20/35/45 + Pure EMA Cross)</div>
   <div class="grid">
-    <div class="card"><div class="lbl">Stufe-6 Endkapital</div><div class="val">{s6['endkapital']:,.2f} $ ({s6['rendite_pct']:+.2f} %)</div></div>
-    <div class="card"><div class="lbl">Trefferquote (S6 vs. S2)</div><div class="val">{s6['win_rate']} % vs. {s2['win_rate']} %</div></div>
-    <div class="card"><div class="lbl">Profit-Faktor</div><div class="val">{s6['profit_faktor']} (S2: {s2['profit_faktor']})</div></div>
-    <div class="card"><div class="lbl">Max. Drawdown</div><div class="val" style="color:#fbbf24;">{s6['max_dd_pct']} % (S2: {s2['max_dd_pct']} %)</div></div>
+    <div class="card"><div class="lbl">Stufe 6 (Live)</div><div class="val" style="color:#94a3b8;">{s6['endkapital']:,.2f} $ ({s6['rendite_pct']:+.2f} %)</div></div>
+    <div class="card"><div class="lbl">Stufe 7A (Rebalance)</div><div class="val" style="color:#38bdf8;">{s7a['endkapital']:,.2f} $ ({s7a['rendite_pct']:+.2f} %)</div></div>
+    <div class="card"><div class="lbl">Stufe 7B (Rebalance + Pure Cross)</div><div class="val" style="color:#10b981;">{s7b['endkapital']:,.2f} $ ({s7b['rendite_pct']:+.2f} %)</div></div>
   </div>
   <canvas id="c"></canvas>
 <script>
-  const s2V = {s2_vals}, s6V = {s6_vals};
+  const s6V = {s6_vals}, s7aV = {s7a_vals}, s7bV = {s7b_vals};
   const cv = document.getElementById('c');
   cv.width = cv.clientWidth * 2; cv.height = 840;
   const ctx = cv.getContext('2d'); ctx.scale(2, 2);
   const W = cv.clientWidth, H = 420, pad = 55;
-  const all = [...s2V, ...s6V];
+  const all = [...s6V, ...s7aV, ...s7bV];
   const minV = Math.min(...all) * 0.998, maxV = Math.max(...all) * 1.002;
   const xOf = i => pad + (i / (s6V.length - 1)) * (W - pad - 20);
   const yOf = v => H - 30 - ((v - minV) / (maxV - minV)) * (H - 55);
@@ -379,8 +370,9 @@ def schreibe_vergleichs_html(s2: dict, s6: dict):
     arr.forEach((v, i) => i === 0 ? ctx.moveTo(xOf(i), yOf(v)) : ctx.lineTo(xOf(i), yOf(v)));
     ctx.stroke();
   }}
-  drawLine(s2V, '#64748b', 1.8);
-  drawLine(s6V, '#10b981', 2.6);
+  drawLine(s6V, '#64748b', 1.6);
+  drawLine(s7aV, '#38bdf8', 2.2);
+  drawLine(s7bV, '#10b981', 2.6);
 </script>
 </body>
 </html>"""
@@ -390,36 +382,34 @@ def schreibe_vergleichs_html(s2: dict, s6: dict):
 
 if __name__ == "__main__":
     daten_map = lade_backtest_daten()
-    s2_res = simuliere_portfolio(daten_map, modus="stufe2")
-    s6_res = simuliere_portfolio(daten_map, modus="stufe6")
-    schreibe_vergleichs_html(s2_res, s6_res)
+    s6 = simuliere_portfolio(daten_map, GEWICHTUNG_S6, mit_ema_pullback=True)
+    s7a = simuliere_portfolio(daten_map, GEWICHTUNG_S7, mit_ema_pullback=True)
+    s7b = simuliere_portfolio(daten_map, GEWICHTUNG_S7, mit_ema_pullback=False)
+    schreibe_vergleichs_html(s6, s7a, s7b)
 
-    print("\n" + "=" * 82)
-    print("90-TAGE VERGLEICH: STUFE 2 (AKTUELL) VS. STUFE 6 (PULLBACK-BREMSE + BB)")
-    print("=" * 82)
-    print(f"{'Kennzahl':<26} | {'Stufe 2 (Aktuell)':>24} | {'Stufe 6 (Feinschliff)':>24}")
-    print("-" * 82)
-    print(f"{'Endkapital':<26} | {s2_res['endkapital']:>22,.2f} $ | {s6_res['endkapital']:>22,.2f} $")
-    print(f"{'Nettogewinn ($)':<26} | {s2_res['nettogewinn']:>+22,.2f} $ | {s6_res['nettogewinn']:>+22,.2f} $")
-    print(f"{'Rendite (90 Tage)':<26} | {s2_res['rendite_pct']:>+22.2f} % | {s6_res['rendite_pct']:>+22.2f} %")
-    print(f"{'Trefferquote':<26} | {s2_res['win_rate']:>22.1f} % | {s6_res['win_rate']:>22.1f} %")
-    print(f"{'Profit-Faktor':<26} | {s2_res['profit_faktor']:>24.2f} | {s6_res['profit_faktor']:>24.2f}")
-    print(f"{'Max. Drawdown':<26} | {s2_res['max_dd_pct']:>22.2f} % | {s6_res['max_dd_pct']:>22.2f} %")
-    print(f"{'Trades / Teilgewinne':<26} | {s2_res['trades']:>17} / {s2_res['teilgewinne']:>4} | {s6_res['trades']:>17} / {s6_res['teilgewinne']:>4}")
+    print("\n" + "=" * 96)
+    print("90-TAGE VERGLEICH: STUFE 6 (50/30/20) VS. STUFE 7A (20/35/45) VS. STUFE 7B (PURE EMA CROSS)")
+    print("=" * 96)
+    print(f"{'Kennzahl':<22} | {'Stufe 6 (Live)':>21} | {'Stufe 7A (Rebal.)':>21} | {'Stufe 7B (Pure X)':>21}")
+    print("-" * 96)
+    print(f"{'Endkapital':<22} | {s6['endkapital']:>19,.2f} $ | {s7a['endkapital']:>19,.2f} $ | {s7b['endkapital']:>19,.2f} $")
+    print(f"{'Nettogewinn ($)':<22} | {s6['nettogewinn']:>+19,.2f} $ | {s7a['nettogewinn']:>+19,.2f} $ | {s7b['nettogewinn']:>+19,.2f} $")
+    print(f"{'Rendite (90 Tage)':<22} | {s6['rendite_pct']:>+19.2f} % | {s7a['rendite_pct']:>+19.2f} % | {s7b['rendite_pct']:>+19.2f} %")
+    print(f"{'Trefferquote':<22} | {s6['win_rate']:>19.1f} % | {s7a['win_rate']:>19.1f} % | {s7b['win_rate']:>19.1f} %")
+    print(f"{'Profit-Faktor':<22} | {s6['profit_faktor']:>21.2f} | {s7a['profit_faktor']:>21.2f} | {s7b['profit_faktor']:>21.2f}")
+    print(f"{'Max. Drawdown':<22} | {s6['max_dd_pct']:>19.2f} % | {s7a['max_dd_pct']:>19.2f} % | {s7b['max_dd_pct']:>19.2f} %")
+    print(f"{'Trades / Teilgewinne':<22} | {s6['trades']:>14} / {s6['teilgewinne']:>4} | {s7a['trades']:>14} / {s7a['teilgewinne']:>4} | {s7b['trades']:>14} / {s7b['teilgewinne']:>4}")
 
-    print("\n" + "-" * 82)
-    print("DIAGNOSE PRO MARKT (STUFE 2 vs. STUFE 6)")
-    print("-" * 82)
-    for sym in ASSETS:
-        a2 = s2_res["asset_stats"].get(sym, {"pnl": 0.0, "trades": 0, "wins": 0})
-        a6 = s6_res["asset_stats"].get(sym, {"pnl": 0.0, "trades": 0, "wins": 0})
-        print(f"• {sym:<10} | S2: {a2['pnl']:>+8.2f} $ ({a2['trades']:>2} Tr) | S6: {a6['pnl']:>+8.2f} $ ({a6['trades']:>2} Tr)")
-
-    print("\n" + "-" * 82)
-    print("DIAGNOSE PRO STRATEGIE (STUFE 2 vs. STUFE 6)")
-    print("-" * 82)
-    for st in STRATEGIE_GEWICHTUNG:
-        st2 = s2_res["strat_stats"].get(st, {"pnl": 0.0, "trades": 0, "wins": 0})
-        st6 = s6_res["strat_stats"].get(st, {"pnl": 0.0, "trades": 0, "wins": 0})
-        print(f"• {st:<20} | S2: {st2['pnl']:>+8.2f} $ ({st2['trades']:>2} Tr) | S6: {st6['pnl']:>+8.2f} $ ({st6['trades']:>2} Tr)")
-    print("=" * 82)
+    print("\n" + "-" * 96)
+    print("DIAGNOSE PRO STRATEGIE (S6 vs. S7A vs. S7B)")
+    print("-" * 96)
+    for st in GEWICHTUNG_S6:
+        r6 = s6["strat_stats"].get(st, {"pnl": 0.0, "trades": 0})
+        r7a = s7a["strat_stats"].get(st, {"pnl": 0.0, "trades": 0})
+        r7b = s7b["strat_stats"].get(st, {"pnl": 0.0, "trades": 0})
+        print(
+            f"• {st:<18} | S6: {r6['pnl']:>+8.2f} $ ({r6['trades']:>2}) "
+            f"| 7A: {r7a['pnl']:>+8.2f} $ ({r7a['trades']:>2}) "
+            f"| 7B: {r7b['pnl']:>+8.2f} $ ({r7b['trades']:>2})"
+        )
+    print("=" * 96)
