@@ -1,5 +1,5 @@
 import csv
-from datetime import datetime
+from datetime import datetime, time as dt_time
 import json
 import math
 import os
@@ -13,7 +13,7 @@ import yfinance as yf
 from strategies.sma_crossover import sma
 from strategies.rsi_strategy import rsi
 from strategies.bollinger_strategy import bollinger_lower
-from strategies.price_action_vp import generiere_pa_vp_signale
+from strategies.price_action_vp import generiere_pa_vp_signale, berechne_footprint_und_waende
 
 load_dotenv()
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
@@ -26,10 +26,12 @@ CRYPTO_DATA_URL = "https://data.alpaca.markets/v1beta3/crypto/us"
 
 KONTO_DATEI = "alpaca_account.json"
 JOURNAL_DATEI = "alpaca_journal.csv"
+TELEMETRIE_DATEI = "bot_telemetry.json"
 
-STARTKAPITAL = 90_000.0    # 90.000 $ aktives Bot-Budget (10.000 $ Puffer im 100k Demokonto)
-TRAILING_SL = 0.025        # 2,5 % Trailing Stop
-ZIEL_ATR_PCT = 0.015       # 1,5 % Ziel-Volatilität für High-Beta Assets
+STARTKAPITAL = 90_000.0          # 90.000 $ aktives Bot-Budget (10.000 $ Puffer im 100k Demokonto)
+TRAILING_SL = 0.025              # 2,5 % Trailing Stop
+ZIEL_ATR_PCT = 0.015             # 1,5 % Ziel-Volatilität für High-Beta Assets
+MAX_OVERNIGHT_SPREAD_PCT = 0.20  # Max. erlaubter Bid/Ask-Spread in Asien/Pre/After-Hours
 
 ASSETS = {
     "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.20, "dxy_filter": False, "is_crypto": True},
@@ -71,6 +73,33 @@ def ziel_gewichtung() -> dict[str, float]:
     return gewichte
 
 
+def aktuelle_us_session() -> tuple[bool, str]:
+    """
+    Prüft, ob der 24/5-Handel (Asien Overnight, Europa Pre-Market, US Regular, After-Hours)
+    aktiv ist und liefert den Namen der aktuellen Session zurück.
+    """
+    jetzt_ny = datetime.now(ZoneInfo("America/New_York"))
+    wd = jetzt_ny.weekday()
+    t = jetzt_ny.time()
+
+    if wd == 5:
+        return False, "Wochenend-Pause (Samstag)"
+    if wd == 6:
+        if t >= dt_time(20, 0):
+            return True, "Asien Overnight (24/5)"
+        return False, "Wochenend-Pause (Sonntag bis 02:00 MEZ)"
+    if wd == 4 and t >= dt_time(20, 0):
+        return False, "Wochenend-Pause (Freitag ab 02:00 MEZ)"
+
+    if dt_time(9, 30) <= t < dt_time(16, 0):
+        return True, "US-Hauptbörse (15:30–22:00 MEZ)"
+    if dt_time(4, 0) <= t < dt_time(9, 30):
+        return True, "Europa / Pre-Market (10:00–15:30 MEZ)"
+    if dt_time(16, 0) <= t < dt_time(20, 0):
+        return True, "US After-Hours (22:00–02:00 MEZ)"
+    return True, "Asien Overnight (02:00–10:00 MEZ)"
+
+
 def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -> dict | list:
     if not ALPACA_KEY or not ALPACA_SECRET:
         raise RuntimeError("ALPACA_API_KEY oder ALPACA_SECRET_KEY fehlt in den Umgebungsvariablen!")
@@ -80,7 +109,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "HybridTurbo90kBot/8.0",
+        "User-Agent": "SwingTerminalBot245/10.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -94,17 +123,50 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         raise RuntimeError(f"Alpaca API Fehler ({e.code}): {fehler_text}") from e
 
 
-def hole_live_kurs(symbol: str, is_crypto: bool, fallback_kurs: float) -> tuple[float, str]:
+def hole_bid_ask(symbol: str) -> tuple[float, float]:
+    """Holt aktuellen Bid- und Ask-Kurs für Spread-Prüfung & Extended-Hours-Limits."""
+    for url in (
+        f"{STOCK_DATA_URL}/stocks/{symbol}/quotes/latest",
+        f"{STOCK_DATA_URL}/stocks/{symbol}/quotes/latest?feed=iex",
+    ):
+        try:
+            daten = alpaca_request(url)
+            q = daten.get("quote", {})
+            bid = float(q.get("bp", 0.0) or 0.0)
+            ask = float(q.get("ap", 0.0) or 0.0)
+            if bid > 0 and ask > 0:
+                return bid, ask
+        except Exception:
+            continue
+    return 0.0, 0.0
+
+
+def hole_live_kurs(symbol: str, is_crypto: bool, fallback_kurs: float, us_hauptboerse: bool) -> tuple[float, str]:
     try:
         if is_crypto:
             daten = alpaca_request(f"{CRYPTO_DATA_URL}/latest/trades?symbols={symbol}")
             preis = float(daten["trades"][symbol]["p"])
             return preis, "Alpaca Crypto 24/7"
-        daten = alpaca_request(f"{STOCK_DATA_URL}/stocks/{symbol}/trades/latest?feed=iex")
-        preis = float(daten["trade"]["p"])
-        return preis, "Alpaca Live"
+
+        if not us_hauptboerse:
+            bid, ask = hole_bid_ask(symbol)
+            if bid > 0 and ask > 0 and ((ask - bid) / bid) < 0.02:
+                return round((bid + ask) / 2.0, 2), "Alpaca Overnight Mid"
+
+        for url in (
+            f"{STOCK_DATA_URL}/stocks/{symbol}/trades/latest",
+            f"{STOCK_DATA_URL}/stocks/{symbol}/trades/latest?feed=iex",
+        ):
+            try:
+                daten = alpaca_request(url)
+                preis = float(daten["trade"]["p"])
+                if preis > 0:
+                    return preis, "Alpaca Live"
+            except Exception:
+                continue
     except Exception:
-        return fallback_kurs, "Yahoo 1h-Close"
+        pass
+    return fallback_kurs, "Yahoo 1h-Close"
 
 
 def hole_verfuegbare_crypto_menge(symbol: str) -> float:
@@ -116,14 +178,48 @@ def hole_verfuegbare_crypto_menge(symbol: str) -> float:
         return 0.0
 
 
-def platziere_etf_market_order(symbol: str, side: str, anzahl: int) -> tuple[float, int]:
-    order_daten = {
-        "symbol": symbol,
-        "qty": str(anzahl),
-        "side": side,
-        "type": "market",
-        "time_in_force": "day",
-    }
+def platziere_etf_order(
+    symbol: str,
+    side: str,
+    anzahl: int,
+    us_hauptboerse: bool,
+    fallback_kurs: float,
+) -> tuple[float, int, str]:
+    """
+    Sendet Market-Orders während der US-Hauptbörse (15:30–22:00 MEZ) und
+    spread-geschützte Limit-Orders (extended_hours=True) in Asien, Pre-Market & After-Hours.
+    """
+    if us_hauptboerse:
+        order_daten: dict = {
+            "symbol": symbol,
+            "qty": str(anzahl),
+            "side": side,
+            "type": "market",
+            "time_in_force": "day",
+        }
+    else:
+        bid, ask = hole_bid_ask(symbol)
+        if side == "buy":
+            if bid <= 0 or ask <= 0:
+                return 0.0, 0, "Kein aktiver Overnight-Quote"
+            spread_pct = ((ask - bid) / bid) * 100.0
+            if spread_pct > MAX_OVERNIGHT_SPREAD_PCT:
+                return 0.0, 0, f"Spread zu breit ({spread_pct:.2f} % > {MAX_OVERNIGHT_SPREAD_PCT:.2f} %)"
+            limit_preis = round(ask * 1.0015, 2)
+        else:
+            basis_bid = bid if bid > 0 else fallback_kurs
+            limit_preis = round(basis_bid * 0.9975, 2)
+
+        order_daten = {
+            "symbol": symbol,
+            "qty": str(anzahl),
+            "side": side,
+            "type": "limit",
+            "limit_price": f"{limit_preis:.2f}",
+            "time_in_force": "day",
+            "extended_hours": True,
+        }
+
     order = alpaca_request(f"{TRADING_URL}/orders", method="POST", payload=order_daten)
     order_id = order["id"]
 
@@ -131,9 +227,21 @@ def platziere_etf_market_order(symbol: str, side: str, anzahl: int) -> tuple[flo
         time.sleep(0.5)
         status_info = alpaca_request(f"{TRADING_URL}/orders/{order_id}")
         if status_info.get("status") == "filled":
-            return float(status_info["filled_avg_price"]), int(float(status_info["filled_qty"]))
+            return float(status_info["filled_avg_price"]), int(float(status_info["filled_qty"])), "OK"
 
-    return 0.0, 0
+    # Nicht sofort gefüllte Extended-Hours-Limit-Order sauber stornieren, damit nichts offen hängen bleibt
+    if not us_hauptboerse:
+        try:
+            alpaca_request(f"{TRADING_URL}/orders/{order_id}", method="DELETE")
+            time.sleep(0.3)
+            final_info = alpaca_request(f"{TRADING_URL}/orders/{order_id}")
+            if float(final_info.get("filled_qty", 0) or 0) > 0:
+                return float(final_info["filled_avg_price"]), int(float(final_info["filled_qty"])), "OK"
+        except Exception:
+            pass
+        return 0.0, 0, "Extended-Hours Limit nicht gefüllt (storniert)"
+
+    return 0.0, 0, "Order-Timeout"
 
 
 def platziere_crypto_market_order(
@@ -198,7 +306,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "HybridTurbo90kBot/8.0",
+            "User-Agent": "SwingTerminalBot245/10.0",
         },
     )
     try:
@@ -276,10 +384,12 @@ def logge_trade(eintrag: dict):
         writer.writerow(eintrag)
 
 
-# 1. Alpaca-Verbindung, Kontostand, offene Orders & Positionen laden
+# 1. Alpaca-Verbindung, Session-Status, Kontostand, offene Orders & Positionen laden
 broker_account = alpaca_request(f"{TRADING_URL}/account")
 clock = alpaca_request(f"{TRADING_URL}/clock")
-us_markt_offen = bool(clock.get("is_open", False))
+us_hauptboerse = bool(clock.get("is_open", False))
+session_24_5_aktiv, session_name = aktuelle_us_session()
+
 broker_cash = float(broker_account.get("cash", 0.0))
 broker_equity = float(broker_account.get("equity", 0.0))
 
@@ -297,6 +407,8 @@ offene_orders = {
 # 2. Makro-Daten: US-Dollar-Index (DXY < 50-Tage-SMA) für Edelmetalle (GLD & SLV)
 dxy_raw = yf.Ticker("DX-Y.NYB").history(period="120d", interval="1d")["Close"].dropna()
 dxy_makro_ok = True
+dxy_kurs = 0.0
+dxy_sma50 = 0.0
 dxy_info = "Neutral"
 heute_datum = pd.Timestamp.now(tz="America/New_York").date()
 
@@ -316,13 +428,17 @@ if len(dxy_raw) > 50:
         else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Krypto & Tech aktiv)"
     )
 
-# 3. Marktdaten, Hybrid-Signale, Volume Profile / Delta & ATR-Sizing berechnen
+# 3. Marktdaten (inkl. Pre/After-Market), Hybrid-Signale, Footprint-Wände & ATR-Sizing berechnen
 markt_daten = {}
 signale = {}
 neuester_zeitstempel = str(pd.Timestamp.now())
 
 for symbol, asset_cfg in ASSETS.items():
-    daten_1h = yf.Ticker(asset_cfg["yf_ticker"]).history(period="120d", interval="1h").dropna()
+    daten_1h = yf.Ticker(asset_cfg["yf_ticker"]).history(
+        period="120d",
+        interval="1h",
+        prepost=not asset_cfg["is_crypto"],
+    ).dropna()
     daten = generiere_pa_vp_signale(daten_1h)
 
     close = daten["Close"]
@@ -335,15 +451,24 @@ for symbol, asset_cfg in ASSETS.items():
     atr_pct = berechne_atr_pct(daten)
     size_faktor = min(1.0, max(0.45, ZIEL_ATR_PCT / atr_pct)) if atr_pct > 0 else 1.0
 
-    live_kurs, quelle = hole_live_kurs(symbol, asset_cfg["is_crypto"], float(close.iloc[-1]))
+    live_kurs, quelle = hole_live_kurs(
+        symbol, asset_cfg["is_crypto"], float(close.iloc[-1]), us_hauptboerse
+    )
     kerzen_zeit = str(daten.index[-1])
     neuester_zeitstempel = kerzen_zeit
 
     poc_val = daten["POC"].iloc[-1]
     poc_aktuell = float(poc_val) if pd.notna(poc_val) else 0.0
+    val_aktuell = float(daten["VAL"].iloc[-1]) if pd.notna(daten["VAL"].iloc[-1]) else 0.0
+    vah_aktuell = float(daten["VAH"].iloc[-1]) if pd.notna(daten["VAH"].iloc[-1]) else 0.0
     delta_val = daten["Delta"].iloc[-1]
     delta_aktuell = float(delta_val) if pd.notna(delta_val) else 0.0
-    vp_delta_ok = (live_kurs > poc_aktuell) and (delta_aktuell > 0)
+    rel_vol_aktuell = float(daten["Rel_Vol"].iloc[-1]) if pd.notna(daten["Rel_Vol"].iloc[-1]) else 1.0
+
+    fp_info = berechne_footprint_und_waende(daten_1h, daten, live_kurs)
+    naechste_wid_pct = fp_info["naechste_wid_pct"]
+    wand_frei = (naechste_wid_pct > 0.45) or (rel_vol_aktuell >= 1.15)
+    vp_delta_ok = (live_kurs > poc_aktuell) and (delta_aktuell > 0) and wand_frei
 
     if live_kurs <= poc_aktuell and delta_aktuell <= 0:
         vp_status = f"VP/Delta blockiert (<= POC {poc_aktuell:.2f} $ & Delta -)"
@@ -351,8 +476,10 @@ for symbol, asset_cfg in ASSETS.items():
         vp_status = f"VP blockiert (<= POC {poc_aktuell:.2f} $)"
     elif delta_aktuell <= 0:
         vp_status = f"Delta blockiert (Delta < 0 | POC {poc_aktuell:.2f} $)"
+    elif not wand_frei:
+        vp_status = f"Wand blockiert (Wid +{naechste_wid_pct:.2f} % voraus)"
     else:
-        vp_status = f"VP+Delta OK (> POC {poc_aktuell:.2f} $ & Delta +)"
+        vp_status = f"VP+Delta+Wand OK (> POC {poc_aktuell:.2f} $ | Wid +{naechste_wid_pct:.2f} %)"
 
     markt_daten[symbol] = {
         "kurs": live_kurs,
@@ -360,10 +487,21 @@ for symbol, asset_cfg in ASSETS.items():
         "zeit": kerzen_zeit,
         "is_crypto": asset_cfg["is_crypto"],
         "poc": poc_aktuell,
+        "val": val_aktuell,
+        "vah": vah_aktuell,
+        "delta": delta_aktuell,
+        "rel_vol": rel_vol_aktuell,
+        "ema9": float(ema_9.iloc[-1]),
+        "ema21": float(ema_21.iloc[-1]),
+        "sma100": float(sma_100.iloc[-1]),
+        "rsi": float(rsi_14.iloc[-1]),
         "atr_pct": atr_pct,
         "size_faktor": size_faktor,
         "vp_delta_ok": vp_delta_ok,
         "vp_status": vp_status,
+        "absorption_pct": fp_info["absorption_pct"],
+        "naechste_wid_pct": naechste_wid_pct,
+        "waende": fp_info["waende"],
     }
 
     makro_ok = dxy_makro_ok if asset_cfg["dxy_filter"] else True
@@ -425,7 +563,7 @@ konto = lade_konto()
 meldungen = []
 trade_geschlossen = False
 
-# 4. Alpaca-Selbstabgleich (Reconciliation: Lokale Töpfe vs. echte Broker-Positionen & Stops)
+# 4. Alpaca-Selbstabgleich (Reconciliation)
 for symbol, asset_cfg in ASSETS.items():
     broker_key = symbol.replace("/", "")
     broker_qty = broker_positionen.get(broker_key, 0.0)
@@ -485,7 +623,7 @@ for symbol, asset_cfg in ASSETS.items():
                         neue_id, neuer_stop = platziere_server_trailing_stop(symbol, int(pos["units"]), TRAILING_SL)
                         pos["sl_order_id"] = neue_id
                         if neuer_stop > 0:
-                            pos["trailing_sl"] = round(neuer_stop, 2)
+                            pos["trailing_sl"] = max(pos["trailing_sl"], round(neuer_stop, 2))
                         meldungen.append(
                             f"**[STOP-SCHUTZ ERNEUERT | {key}]**\n"
                             f"• Serverseitiger 2,5 % Trailing Stop für {pos['units']} Stk {symbol} neu gesetzt ({pos['trailing_sl']:.2f} $)."
@@ -493,19 +631,19 @@ for symbol, asset_cfg in ASSETS.items():
                 except Exception:
                     pass
 
-# 5. Alle 21 Strategie-Töpfe verwalten & Orders ausführen
+# 5. Alle 21 Strategie-Töpfe verwalten & Orders ausführen (24/7 Krypto + 24/5 Alle Sessions)
 for key, bucket in konto["buckets"].items():
     sig = signale[key]
     symbol = sig["symbol"]
     is_crypto = sig["is_crypto"]
-    handel_erlaubt = True if is_crypto else us_markt_offen
+    handel_erlaubt = True if is_crypto else session_24_5_aktiv
     aktueller_kurs = markt_daten[symbol]["kurs"]
     zeitstempel = markt_daten[symbol]["zeit"]
 
     if bucket["position"] is not None:
         pos = bucket["position"]
 
-        # --- KRYPTO-VERWALTUNG (24/7 mit lokalem Trailing-Stop-Tracking) ---
+        # --- KRYPTO (24/7) ---
         if is_crypto:
             stop_ausgeloest = aktueller_kurs <= pos["trailing_sl"]
 
@@ -552,7 +690,7 @@ for key, bucket in konto["buckets"].items():
                     pos["trailing_sl"] = neuer_sl
             continue
 
-        # --- US-AKTIEN/ETF-VERWALTUNG (NVDA, QQQM, GLD, SLV mit serverseitigem GTC Trailing Stop) ---
+        # --- US-AKTIEN & EDELMETALL-ETFs (24/5: Asien, Europa, US-Hauptbörse & After-Hours) ---
         sl_order_id = pos.get("sl_order_id")
         sl_status_info = alpaca_request(f"{TRADING_URL}/orders/{sl_order_id}") if sl_order_id else {}
 
@@ -592,17 +730,39 @@ for key, bucket in konto["buckets"].items():
             continue
 
         if sl_status_info.get("stop_price"):
-            pos["trailing_sl"] = round(float(sl_status_info["stop_price"]), 2)
+            pos["trailing_sl"] = max(pos["trailing_sl"], round(float(sl_status_info["stop_price"]), 2))
 
-        if sig["verkauf"] and handel_erlaubt:
+        # Auch außerhalb der US-Hauptbörse (Asien / Pre / After) Trailing-Stop lokal nachziehen & absichern
+        neuer_sl_lokal = round(aktueller_kurs * (1 - TRAILING_SL), 2)
+        if neuer_sl_lokal > pos["trailing_sl"]:
+            pos["trailing_sl"] = neuer_sl_lokal
+
+        overnight_stop_hit = (not us_hauptboerse) and (aktueller_kurs <= pos["trailing_sl"])
+
+        if (sig["verkauf"] or overnight_stop_hit) and handel_erlaubt:
             if sl_order_id:
                 storno_info = storniere_server_stop(sl_order_id)
                 if storno_info.get("status") == "filled":
                     continue
 
-            fill_kurs, fill_qty = platziere_etf_market_order(symbol, "sell", anzahl=int(pos["units"]))
+            fill_kurs, fill_qty, order_msg = platziere_etf_order(
+                symbol,
+                "sell",
+                anzahl=int(pos["units"]),
+                us_hauptboerse=us_hauptboerse,
+                fallback_kurs=aktueller_kurs,
+            )
+            if fill_qty <= 0:
+                print(f"Hinweis [{key}]: Verkauf pausiert ({order_msg}).")
+                continue
+
             exit_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
-            verkaufte_anteile = fill_qty if fill_qty > 0 else int(pos["units"])
+            verkaufte_anteile = fill_qty
+            verkaufs_grund = (
+                f"24/5 Trailing-Stop ({session_name})"
+                if overnight_stop_hit
+                else f"{key} Verkaufssignal ({session_name})"
+            )
 
             erloes = verkaufte_anteile * exit_kurs
             gewinn_usd = erloes - pos["investiert_usd"]
@@ -621,7 +781,7 @@ for key, bucket in konto["buckets"].items():
                 "Einstieg_Kurs": round(pos["entry_price"], 2),
                 "Ausstieg_Kurs": round(exit_kurs, 2),
                 "Anteile": verkaufte_anteile,
-                "Grund": f"{key} Verkaufssignal",
+                "Grund": verkaufs_grund,
                 "Gewinn_USD": round(gewinn_usd, 2),
                 "Gewinn_Pct": round(gewinn_pct, 2),
                 "Topf_Neu": bucket["cash"],
@@ -629,14 +789,14 @@ for key, bucket in konto["buckets"].items():
 
             meldungen.append(
                 f"**[VERKAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{exit_kurs:.2f} $** | Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**\n"
-                f"• Topf neu: **{bucket['cash']:.2f} $**"
+                f"• Grund: **{verkaufs_grund}** | Fill-Kurs: **{exit_kurs:.2f} $**\n"
+                f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
             )
 
-    # --- KAUFSIGNAL (Hybrid + ATR-Volatilitäts-Sizing) ---
+    # --- KAUFSIGNAL (24/7 Krypto + 24/5 Alle Sessions für Aktien & Gold/Silber) ---
     elif sig["kauf"] and bucket["cash"] >= 10.0:
         if not handel_erlaubt:
-            print(f"Hinweis [{key}]: Hybrid-Kaufsignal aktiv, warte auf US-Börsenöffnung (15:30 MEZ).")
+            print(f"Hinweis [{key}]: Kaufsignal aktiv, warte auf Session-Start ({session_name}).")
             continue
 
         poc_info = markt_daten[symbol]["poc"]
@@ -674,9 +834,19 @@ for key, bucket in konto["buckets"].items():
             if anzahl_aktien < 1:
                 continue
 
-            fill_kurs, fill_qty = platziere_etf_market_order(symbol, "buy", anzahl=anzahl_aktien)
+            fill_kurs, fill_qty, order_msg = platziere_etf_order(
+                symbol,
+                "buy",
+                anzahl=anzahl_aktien,
+                us_hauptboerse=us_hauptboerse,
+                fallback_kurs=aktueller_kurs,
+            )
+            if fill_qty < 1:
+                print(f"Hinweis [{key}]: Einstieg pausiert ({order_msg}).")
+                continue
+
             entry_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
-            gekaufte_anteile = fill_qty if fill_qty > 0 else anzahl_aktien
+            gekaufte_anteile = fill_qty
             investiert = round(gekaufte_anteile * entry_kurs, 2)
 
             sl_order_id, server_sl_preis = platziere_server_trailing_stop(symbol, gekaufte_anteile, TRAILING_SL)
@@ -692,13 +862,14 @@ for key, bucket in konto["buckets"].items():
                 "sl_order_id": sl_order_id,
             }
 
+            order_art = "Market" if us_hauptboerse else "24/5 Extended-Limit"
             meldungen.append(
-                f"**[TURBO KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
-                f"• Serverseitiger 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
+                f"**[24/5 KAUF {symbol} | {key}]**\n"
+                f"• Session: **{session_name}** ({order_art}) | Fill: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +)\n"
+                f"• Menge: **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %) | Trailing Stop: **{sl_kurs:.2f} $**"
             )
 
-# 6. Sofort-Zinseszins: Nach jedem geschlossenen Trade freies Cash direkt auf freie Töpfe skalieren
+# 6. Sofort-Zinseszins nach jedem geschlossenen Trade
 if trade_geschlossen:
     gewichte = ziel_gewichtung()
     freie_keys = [k for k, b in konto["buckets"].items() if b["position"] is None]
@@ -708,7 +879,7 @@ if trade_geschlossen:
         for k in freie_keys:
             konto["buckets"][k]["cash"] = round(freies_cash * (gewichte[k] / gesamt_anteil), 2)
 
-# 7. Gesamtwert berechnen & täglichen Abendreport (ab 22:05 MEZ) prüfen
+# 7. Gesamtwert, Telemetrie-Export & täglicher Abendreport (22:05 MEZ)
 gesamt_wert = 0.0
 offene_pos_anzahl = 0
 gesamt_trades = 0
@@ -746,7 +917,7 @@ if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
 
     meldungen.append(
         f"**[TAGESREPORT {heute_de_str} | 22:05 MEZ]**\n"
-        f"• Bot-Portfolio (90k Turbo): **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**)\n"
+        f"• Bot-Portfolio (90k 24/5 Turbo): **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**)\n"
         f"• Aktive Positionen: **{offene_pos_anzahl} / 21** | Abgeschlossene Trades: **{gesamt_trades}**\n"
         f"• Makro-Filter: {dxy_info}\n"
         + "\n".join(asset_zeilen)
@@ -754,16 +925,39 @@ if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
 
 speichere_konto(konto)
 
-# 8. Multi-Asset 24/7 Turbo-Dashboard im Terminal ausgeben
-markt_text = "US-BÖRSE OFFEN + KRYPTO 24/7 AKTIV" if us_markt_offen else "US-BÖRSE ZU (15:30–22:00 MEZ) | BTC/ETH/SOL 24/7 AKTIV"
+with open(TELEMETRIE_DATEI, "w", encoding="utf-8") as f:
+    json.dump({
+        "aktualisiert": jetzt_de.strftime("%Y-%m-%d %H:%M:%S MEZ"),
+        "us_markt_offen": us_hauptboerse,
+        "session_24_5_aktiv": session_24_5_aktiv,
+        "session_name": session_name,
+        "broker_equity": broker_equity,
+        "broker_cash": broker_cash,
+        "portfolio_wert": round(gesamt_wert, 2),
+        "portfolio_pnl": round(gesamt_pnl, 2),
+        "portfolio_pct": round(gesamt_pct, 2),
+        "dxy_kurs": round(dxy_kurs, 2),
+        "dxy_sma50": round(dxy_sma50, 2),
+        "dxy_makro_ok": dxy_makro_ok,
+        "dxy_info": dxy_info,
+        "maerkte": markt_daten,
+        "signale": signale,
+    }, f, indent=2)
+
+# 8. Terminal-Ausgabe & Discord
+markt_text = (
+    f"{session_name} | Krypto 24/7 + Aktien/Gold/Silber 24/5 AKTIV"
+    if session_24_5_aktiv
+    else f"{session_name} | Krypto 24/7 AKTIV"
+)
 kurse_text = " | ".join(
     f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $)"
     for sym, info in markt_daten.items()
 )
 
-print(f"\n=== 24/7 Hybrid Turbo Trader (90k | 7 Märkte | 21 Töpfe) | Stand: {neuester_zeitstempel} ===")
+print(f"\n=== 24/7 + 24/5 Multi-Session Trader (90k | 7 Märkte | 21 Töpfe) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
-print(f"Handelsstatus:          {markt_text}")
+print(f"Aktive Session:         {markt_text}")
 print(f"Live-Kurse & VP-POC:    {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
@@ -789,7 +983,7 @@ for key, bucket in konto["buckets"].items():
     print(f"• {key:<27} | Wert: {wert:8.2f} $ | Trades: {bucket['trades']} | {status}")
 
 print("-" * 120)
-print(f"24/7 PORTFOLIO GESAMT:      {gesamt_wert:,.2f} $ ({gesamt_pnl:+,.2f} $ | {gesamt_pct:+.2f} %)")
+print(f"MULTI-SESSION PORTFOLIO:    {gesamt_wert:,.2f} $ ({gesamt_pnl:+,.2f} $ | {gesamt_pct:+.2f} %)")
 
 if meldungen:
     komplette_nachricht = "\n\n".join(meldungen)
