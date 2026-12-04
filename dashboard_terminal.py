@@ -1,6 +1,10 @@
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import subprocess
+import threading
+import time
 import urllib.request
 import webbrowser
 from zoneinfo import ZoneInfo
@@ -18,7 +22,8 @@ ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY")
 
 KONTO_DATEI = "alpaca_account.json"
 JOURNAL_DATEI = "alpaca_journal.csv"
-HTML_DATEI = "swing_terminal.html"
+HOST = "127.0.0.1"
+PORT = 8050
 
 ASSETS = {
     "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.20, "dxy_filter": False, "is_crypto": True, "sektor": "KRYPTO 24/7"},
@@ -30,9 +35,39 @@ ASSETS = {
     "SLV": {"yf_ticker": "SLV", "anteil": 0.10, "dxy_filter": True, "is_crypto": False, "sektor": "EDELMETALL"},
 }
 
+_CACHE_LOCK = threading.Lock()
+_HIST_CACHE: dict = {"ts": 0.0, "dxy": None, "bars": {}}
+_GIT_SYNC: dict = {"ts": 0.0, "status": "Lokal"}
+
 
 def ema(values, n: int) -> pd.Series:
     return pd.Series(values).ewm(span=n, adjust=False).mean()
+
+
+def sync_git_im_hintergrund():
+    """Zieht neue Cloud-Trades (alpaca_account.json / alpaca_journal.csv) alle 60s still vom Repo."""
+    jetzt = time.time()
+    if jetzt - _GIT_SYNC["ts"] < 60.0:
+        return
+    _GIT_SYNC["ts"] = jetzt
+
+    def _worker():
+        try:
+            res = subprocess.run(
+                ["git", "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0:
+                _GIT_SYNC["status"] = "Cloud Sync OK"
+            else:
+                _GIT_SYNC["status"] = "Lokal aktiv"
+        except Exception:
+            _GIT_SYNC["status"] = "Lokal aktiv"
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def hole_alpaca_live_kurse() -> dict[str, float]:
@@ -49,7 +84,7 @@ def hole_alpaca_live_kurse() -> dict[str, float]:
             "https://data.alpaca.markets/v1beta3/crypto/us/latest/trades?symbols=BTC/USD,ETH/USD,SOL/USD",
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with urllib.request.urlopen(req, timeout=5) as r:
             daten = json.loads(r.read().decode("utf-8")).get("trades", {})
             for sym, info in daten.items():
                 kurse[sym] = float(info["p"])
@@ -62,31 +97,75 @@ def hole_alpaca_live_kurse() -> dict[str, float]:
                 f"https://data.alpaca.markets/v2/stocks/{sym}/trades/latest?feed=iex",
                 headers=headers,
             )
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=4) as r:
                 kurse[sym] = float(json.loads(r.read().decode("utf-8"))["trade"]["p"])
         except Exception:
             pass
     return kurse
 
 
-def lade_terminal_daten() -> dict:
-    live_kurse = hole_alpaca_live_kurse()
-    konto = {"startkapital": 90_000.0, "buckets": {}}
-    if os.path.exists(KONTO_DATEI):
-        with open(KONTO_DATEI, "r", encoding="utf-8") as f:
-            konto = json.load(f)
-
-    journal_rows = []
-    if os.path.exists(JOURNAL_DATEI):
-        df_j = pd.read_csv(JOURNAL_DATEI)
-        if not df_j.empty:
-            journal_rows = df_j.tail(40).iloc[::-1].to_dict(orient="records")
+def hole_historische_basis() -> tuple[dict, dict]:
+    """Cached 1h/4h-Kerzen & DXY für 60s, damit der 5-Sekunden-Live-Tick verzögerungsfrei läuft."""
+    jetzt = time.time()
+    with _CACHE_LOCK:
+        if _HIST_CACHE["bars"] and (jetzt - _HIST_CACHE["ts"] < 60.0):
+            return _HIST_CACHE["dxy"], _HIST_CACHE["bars"]
 
     dxy_raw = yf.Ticker("DX-Y.NYB").history(period="90d", interval="1d")["Close"].dropna()
     dxy_kurs = float(dxy_raw.iloc[-1]) if len(dxy_raw) > 0 else 100.0
     dxy_sma50 = float(dxy_raw.rolling(50).mean().iloc[-1]) if len(dxy_raw) >= 50 else dxy_kurs
     dxy_chg_1d = ((dxy_kurs / float(dxy_raw.iloc[-2])) - 1) * 100 if len(dxy_raw) >= 2 else 0.0
-    dxy_makro_ok = dxy_kurs < dxy_sma50
+    dxy_info = {
+        "kurs": round(dxy_kurs, 2),
+        "sma50": round(dxy_sma50, 2),
+        "chg_1d": round(dxy_chg_1d, 2),
+        "makro_ok": dxy_kurs < dxy_sma50,
+    }
+
+    bars_map = {}
+    for sym, cfg in ASSETS.items():
+        df_1h = yf.Ticker(cfg["yf_ticker"]).history(period="90d", interval="1h").dropna()
+        df_4h = generiere_pa_vp_signale(df_1h)
+        close = df_4h["Close"]
+        bars_map[sym] = {
+            "df_1h": df_1h,
+            "df_4h": df_4h,
+            "e9": ema(close, 9),
+            "e21": ema(close, 21),
+            "s100": sma(close, 100),
+            "r14": rsi(close, 14),
+            "bb_l": bollinger_lower(close, 20, 1.5),
+        }
+
+    with _CACHE_LOCK:
+        _HIST_CACHE["ts"] = time.time()
+        _HIST_CACHE["dxy"] = dxy_info
+        _HIST_CACHE["bars"] = bars_map
+
+    return dxy_info, bars_map
+
+
+def lade_terminal_daten() -> dict:
+    sync_git_im_hintergrund()
+    dxy_info, bars_map = hole_historische_basis()
+    live_kurse = hole_alpaca_live_kurse()
+
+    konto = {"startkapital": 90_000.0, "buckets": {}}
+    if os.path.exists(KONTO_DATEI):
+        try:
+            with open(KONTO_DATEI, "r", encoding="utf-8") as f:
+                konto = json.load(f)
+        except Exception:
+            pass
+
+    journal_rows = []
+    if os.path.exists(JOURNAL_DATEI):
+        try:
+            df_j = pd.read_csv(JOURNAL_DATEI)
+            if not df_j.empty:
+                journal_rows = df_j.tail(40).iloc[::-1].to_dict(orient="records")
+        except Exception:
+            pass
 
     maerkte_payload = {}
     ereignisse = []
@@ -104,15 +183,14 @@ def lade_terminal_daten() -> dict:
     gesamt_cash = 0.0
     gesamt_trades = 0
     aktive_pos_gesamt = 0
+    dxy_makro_ok = dxy_info["makro_ok"]
 
     for sym, cfg in ASSETS.items():
-        df_1h = yf.Ticker(cfg["yf_ticker"]).history(period="90d", interval="1h").dropna()
-        df_4h = generiere_pa_vp_signale(df_1h)
+        b_data = bars_map[sym]
+        df_1h = b_data["df_1h"]
+        df_4h = b_data["df_4h"]
         close = df_4h["Close"]
-        e9, e21 = ema(close, 9), ema(close, 21)
-        s100 = sma(close, 100)
-        r14 = rsi(close, 14)
-        bb_l = bollinger_lower(close, 20, 1.5)
+        e9, e21, s100, r14, bb_l = b_data["e9"], b_data["e21"], b_data["s100"], b_data["r14"], b_data["bb_l"]
 
         kurs = live_kurse.get(sym, float(close.iloc[-1]))
         poc = float(df_4h["POC"].iloc[-1]) if pd.notna(df_4h["POC"].iloc[-1]) else kurs
@@ -143,6 +221,12 @@ def lade_terminal_daten() -> dict:
                 "e21": round(float(r["e21"]), 2) if pd.notna(r["e21"]) else None,
                 "s100": round(float(r["s100"]), 2) if pd.notna(r["s100"]) else None,
             })
+
+        # Letzte Kerze live mit aktuellem Alpaca-Tick aktualisieren
+        if kerzen:
+            kerzen[-1]["c"] = round(kurs, 2)
+            kerzen[-1]["h"] = round(max(kerzen[-1]["h"], kurs), 2)
+            kerzen[-1]["l"] = round(min(kerzen[-1]["l"], kurs), 2)
 
         chg_1h = ((kurs / float(df_1h["Close"].iloc[-2])) - 1) * 100 if len(df_1h) >= 2 else 0.0
         chg_4h = ((kurs / float(close.iloc[-2])) - 1) * 100 if len(close) >= 2 else 0.0
@@ -198,7 +282,7 @@ def lade_terminal_daten() -> dict:
 
         if not makro_ok:
             signal_status = "PAUSIERT (DXY)"
-            diagnose = f"DXY {dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} – Edelmetall-Filter aktiv."
+            diagnose = f"DXY {dxy_info['kurs']:.2f} > SMA50 {dxy_info['sma50']:.2f} – Edelmetall-Filter aktiv."
         elif aktive_pos > 0:
             signal_status = f"AKTIV ({aktive_pos}/3 TÖPFE)"
             diagnose = f"Trailing-Stop überwacht bei {min_sl:,.2f} $ | POC {poc:,.2f} $."
@@ -271,6 +355,7 @@ def lade_terminal_daten() -> dict:
 
     return {
         "stand": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M:%S"),
+        "sync_status": _GIT_SYNC["status"],
         "startkapital": start_kap,
         "gesamt_wert": round(gesamt_wert, 2),
         "gesamt_cash": round(gesamt_cash, 2),
@@ -280,23 +365,18 @@ def lade_terminal_daten() -> dict:
         "gesamt_trades": gesamt_trades,
         "win_rate": win_rate,
         "auslastung_pct": round(((gesamt_wert - gesamt_cash) / gesamt_wert) * 100, 1) if gesamt_wert > 0 else 0.0,
-        "dxy": {
-            "kurs": round(dxy_kurs, 2),
-            "sma50": round(dxy_sma50, 2),
-            "chg_1d": round(dxy_chg_1d, 2),
-            "makro_ok": dxy_makro_ok,
-        },
+        "dxy": dxy_info,
         "equity_punkte": equity_punkte,
         "ereignisse": ereignisse[:25],
         "maerkte": maerkte_payload,
     }
 
 
-HTML_TEMPLATE = """<!DOCTYPE html>
+HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<title>QUANT DESK • 90K MULTI-ASSET SWING TERMINAL</title>
+<title>QUANT DESK • LIVE STREAMING TERMINAL</title>
 <style>
   :root {
     --bg: #080c14;
@@ -384,12 +464,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     align-items: center;
     gap: 6px;
   }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.8); }
+  }
   .brand-dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
     background: var(--green);
     box-shadow: 0 0 8px var(--green);
+    animation: pulseDot 1.6s infinite;
   }
   .ticker-badge {
     background: var(--accent-soft);
@@ -433,7 +518,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     font-weight: 600;
   }
   .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
-  .status-pill {
+  .live-btn {
     background: var(--green-soft);
     color: var(--green);
     border: 1px solid var(--green);
@@ -441,6 +526,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     padding: 2px 10px;
     font-weight: 700;
     font-size: 10.5px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .live-btn.paused {
+    background: var(--red-soft);
+    color: var(--red);
+    border-color: var(--red);
   }
   .clocks { color: var(--muted); font-size: 10.5px; }
 
@@ -491,11 +583,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     font-size: 10.5px;
     letter-spacing: 0.4px;
   }
-  .p-tag {
-    color: var(--accent);
-    font-size: 10px;
-    font-weight: 700;
-  }
+  .p-tag { color: var(--accent); font-size: 10px; font-weight: 700; }
   .p-body { padding: 7px 9px; overflow-y: auto; flex: 1; }
   .chart-panel { grid-column: 2; grid-row: 1 / 3; }
 
@@ -572,7 +660,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
 <div class="topbar">
   <div class="brand-wrap">
-    <div class="brand"><span class="brand-dot"></span>QUANT DESK</div>
+    <div class="brand"><span class="brand-dot" id="live-dot"></span>QUANT DESK</div>
     <span id="top-ticker" class="ticker-badge">BTC/USD</span>
     <span id="top-price" class="pos" style="font-weight:700;font-size:12.5px;">0.00 $</span>
   </div>
@@ -580,20 +668,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="right-controls">
     <div class="clocks" id="world-clocks"></div>
     <button class="theme-btn" onclick="cycleTheme()" id="theme-label">Theme: Obsidian</button>
-    <div class="status-pill">5M CLOUD LIVE</div>
+    <button class="live-btn" onclick="toggleLive()" id="live-pill">LIVE • 5s</button>
   </div>
 </div>
 
 <div class="kpi-strip" id="kpi-strip"></div>
 
 <div class="grid">
-  <!-- 1) SIGNAL • WAND LIVE -->
   <div class="panel">
     <div class="p-head"><span>1) SIGNAL & STRUKTUR</span><span class="p-tag" id="p1-badge">4H SCAN</span></div>
     <div class="p-body" id="panel-1"></div>
   </div>
 
-  <!-- 2) CHART • 4H KERZEN & LEVELS -->
   <div class="panel chart-panel">
     <div class="p-head"><span id="p2-title">2) CHART • 4H KERZEN & VP-LEVELS</span><span class="p-tag">EMA 9/21 • POC • VAH/VAL</span></div>
     <div class="p-body" style="padding:3px;position:relative;">
@@ -602,55 +688,46 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- 3) FOOTPRINT • BUY x SELL -->
   <div class="panel">
     <div class="p-head"><span>3) FOOTPRINT • BUY × SELL</span><span class="p-tag" id="p3-poc">POC</span></div>
     <div class="p-body" id="panel-3"></div>
   </div>
 
-  <!-- 4) POSITION & KONTO -->
   <div class="panel">
     <div class="p-head"><span>4) POSITIONEN & TÖPFE</span><span class="p-tag">ALPACA PAPER</span></div>
     <div class="p-body" id="panel-4"></div>
   </div>
 
-  <!-- 5) WAND-STATUS -->
   <div class="panel">
     <div class="p-head"><span>5) LIQUIDITÄTS-WÄNDE</span><span class="p-tag" id="p5-count">ZONEN</span></div>
     <div class="p-body" id="panel-5"></div>
   </div>
 
-  <!-- 6) GAUGES & EQUITY -->
   <div class="panel">
     <div class="p-head"><span>6) PERFORMANCE & EQUITY</span><span class="p-tag" id="p6-pnl">+0.00 %</span></div>
     <div class="p-body" id="panel-6"></div>
   </div>
 
-  <!-- 7) 7-MÄRKTE-MATRIX -->
   <div class="panel">
     <div class="p-head"><span>7) 7-MÄRKTE-MATRIX (21 TÖPFE)</span><span class="p-tag">KLICK = FOKUS</span></div>
     <div class="p-body" id="panel-8"></div>
   </div>
 
-  <!-- 8) TREIBER -->
   <div class="panel">
     <div class="p-head"><span>8) TREND-TREIBER</span><span class="p-tag" id="p9-score">0/100</span></div>
     <div class="p-body" id="panel-9"></div>
   </div>
 
-  <!-- 9) MOMENTUM & ORDERFLOW -->
   <div class="panel">
     <div class="p-head"><span>9) MOMENTUM & ORDERFLOW</span><span class="p-tag">1H / 4H / 24H</span></div>
     <div class="p-body" id="panel-10"></div>
   </div>
 
-  <!-- 10) MAKRO & GELDROTATION -->
   <div class="panel">
     <div class="p-head"><span>10) MAKRO & ROTATION</span><span class="p-tag" id="p11-bias">DXY</span></div>
     <div class="p-body" id="panel-11"></div>
   </div>
 
-  <!-- 11) EREIGNISSE & LOG -->
   <div class="panel">
     <div class="p-head"><span>11) LIVE-EREIGNISSE</span><span class="p-tag">NEUESTE OBEN</span></div>
     <div class="p-body" id="panel-12"></div>
@@ -662,17 +739,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="fkey"><span>F2</span>EMA-LINIEN</div>
   <div class="fkey"><span>F3</span>NÄCHSTER MARKT</div>
   <div class="fkey"><span>F7</span>FARB-THEME</div>
-  <div class="fkey"><span>F9</span>AUTO-RELOAD</div>
+  <div class="fkey"><span>F9</span>LIVE STREAM AN/AUS</div>
   <div class="fkey"><span>F11</span>VOLLBILD</div>
   <div class="mut" id="stand-info"></div>
 </div>
 
 <script>
-const DATA = __DATA_JSON__;
+let DATA = "__DATA_JSON__";
 const SYMBOLS = Object.keys(DATA.maerkte);
 let activeSym = SYMBOLS[0];
 let showEmas = true;
-let autoReload = false;
+let liveStream = true;
+let countdown = 5;
+let isFetching = false;
 let hoverIdx = -1;
 
 const THEMES = [
@@ -690,20 +769,65 @@ function cycleTheme() {
   renderAll();
 }
 
+function toggleLive() {
+  liveStream = !liveStream;
+  const pill = document.getElementById('live-pill');
+  const dot = document.getElementById('live-dot');
+  if (liveStream) {
+    countdown = 5;
+    pill.classList.remove('paused');
+    pill.textContent = `LIVE • ${countdown}s`;
+    dot.style.background = 'var(--green)';
+  } else {
+    pill.classList.add('paused');
+    pill.textContent = 'LIVE PAUSIERT';
+    dot.style.background = 'var(--red)';
+  }
+}
+
+async function fetchLiveTick() {
+  if (isFetching) return;
+  isFetching = true;
+  const pill = document.getElementById('live-pill');
+  pill.textContent = 'TICK...';
+  try {
+    const resp = await fetch('/api/live', { cache: 'no-store' });
+    if (resp.ok) {
+      DATA = await resp.json();
+      renderAll();
+    }
+  } catch (e) {
+    // Bei kurzzeitigem Verbindungsabbruch im nächsten Takt erneut versuchen
+  } finally {
+    isFetching = false;
+    countdown = 5;
+    if (liveStream) pill.textContent = `LIVE • ${countdown}s`;
+  }
+}
+
 function fmt(n, d=2) {
   return Number(n).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
 }
 
-function updateClocks() {
+function updateClocksAndStream() {
   const now = new Date();
   const zones = [['TOK','Asia/Tokyo'],['FRA','Europe/Berlin'],['LON','Europe/London'],['NY','America/New_York']];
   document.getElementById('world-clocks').innerHTML = zones.map(([lbl, tz]) => {
-    const t = now.toLocaleTimeString('de-DE', {timeZone: tz, hour:'2-digit', minute:'2-digit'});
+    const t = now.toLocaleTimeString('de-DE', {timeZone: tz, hour:'2-digit', minute:'2-digit', second:'2-digit'});
     return `${lbl} <b>${t}</b>`;
   }).join(' • ');
+
+  if (liveStream && !isFetching) {
+    countdown -= 1;
+    if (countdown <= 0) {
+      fetchLiveTick();
+    } else {
+      document.getElementById('live-pill').textContent = `LIVE • ${countdown}s`;
+    }
+  }
 }
-setInterval(updateClocks, 1000);
-updateClocks();
+setInterval(updateClocksAndStream, 1000);
+updateClocksAndStream();
 
 function renderKpis() {
   const pnlCls = DATA.gesamt_pnl >= 0 ? 'pos' : 'neg';
@@ -765,7 +889,7 @@ function renderChart(m) {
   const candles = m.kerzen;
   if (!candles || candles.length === 0) return;
 
-  const padR = 62, padT = 28, padB = 16;
+  const padR = 64, padT = 28, padB = 16;
   const priceH = (H - padT - padB) * 0.74;
   const deltaTop = padT + priceH + 10;
   const deltaH = (H - padT - padB) * 0.21;
@@ -780,12 +904,10 @@ function renderChart(m) {
   const yOf = p => padT + priceH - ((p - minP) / (maxP - minP)) * priceH;
   const stepX = (W - padR - 12) / candles.length;
 
-  // Value Area Shading (zwischen VAL und VAH)
   const yVah = yOf(m.vah), yVal = yOf(m.val);
   ctx.fillStyle = 'rgba(56, 189, 248, 0.04)';
   ctx.fillRect(8, yVah, W - padR - 8, Math.max(2, yVal - yVah));
 
-  // Grid & Price Scale
   ctx.strokeStyle = 'rgba(255,255,255,0.05)';
   ctx.lineWidth = 1;
   ctx.font = '10px Inter, sans-serif';
@@ -797,7 +919,6 @@ function renderChart(m) {
     ctx.fillText(fmt(p, 2), W - padR + 6, y + 3);
   }
 
-  // Horizontal VP Levels & Entry/SL
   const levels = [
     {p: m.vah, col: t.red, lbl: 'VAH'},
     {p: m.poc, col: t.gold, lbl: 'POC'},
@@ -818,7 +939,19 @@ function renderChart(m) {
     ctx.fillText(lv.lbl, 10, y - 3);
   });
 
-  // Candlesticks
+  // Live-Kurs-Linie
+  const yLive = yOf(m.kurs);
+  ctx.save();
+  ctx.setLineDash([2, 2]);
+  ctx.strokeStyle = t.accent;
+  ctx.beginPath(); ctx.moveTo(8, yLive); ctx.lineTo(W - padR, yLive); ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = t.accent;
+  ctx.fillRect(W - padR + 2, yLive - 8, 58, 16);
+  ctx.fillStyle = '#050810';
+  ctx.font = 'bold 9.5px Inter, sans-serif';
+  ctx.fillText(fmt(m.kurs, 2), W - padR + 5, yLive + 3);
+
   candles.forEach((c, idx) => {
     const x = 10 + idx * stepX + stepX * 0.5;
     const isUp = c.c >= c.o;
@@ -831,7 +964,6 @@ function renderChart(m) {
     ctx.fillRect(x - bw / 2, Math.min(yO, yC), bw, Math.max(1.5, Math.abs(yC - yO)));
   });
 
-  // EMA 9 & EMA 21
   if (showEmas) {
     [['e9', t.accent], ['e21', t.gold]].forEach(([key, col]) => {
       ctx.strokeStyle = col;
@@ -848,7 +980,6 @@ function renderChart(m) {
     });
   }
 
-  // Delta Histogram
   const maxD = Math.max(...candles.map(c => Math.abs(c.d)), 1);
   const midD = deltaTop + deltaH / 2;
   ctx.strokeStyle = 'rgba(255,255,255,0.08)';
@@ -861,7 +992,6 @@ function renderChart(m) {
     ctx.fillRect(x - bw / 2, c.d >= 0 ? midD - barH : midD, bw, Math.max(1.5, barH));
   });
 
-  // Hover Crosshair
   if (hoverIdx >= 0 && hoverIdx < candles.length) {
     const hc = candles[hoverIdx];
     const hx = 10 + hoverIdx * stepX + stepX * 0.5;
@@ -876,6 +1006,9 @@ function renderChart(m) {
 }
 
 function renderAll() {
+  const scrollState = {};
+  document.querySelectorAll('.p-body').forEach(el => { if (el.id) scrollState[el.id] = el.scrollTop; });
+
   const t = THEMES[themeIdx];
   renderKpis();
   renderTabs();
@@ -884,9 +1017,8 @@ function renderAll() {
   document.getElementById('top-price').textContent = `${fmt(m.kurs)} $ (${m.chg_4h >= 0 ? '+' : ''}${m.chg_4h}% 4h)`;
   document.getElementById('top-price').className = m.chg_4h >= 0 ? 'pos' : 'neg';
   document.getElementById('p2-title').textContent = `2) CHART • ${m.symbol} • 4H KERZEN & VP-LEVELS`;
-  document.getElementById('stand-info').textContent = `Aktualisiert: ${DATA.stand}`;
+  document.getElementById('stand-info').textContent = `Live-Tick: ${DATA.stand} • ${DATA.sync_status}`;
 
-  // Panel 1: Signal & Struktur
   const pocDiff = ((m.kurs - m.poc) / m.poc) * 100;
   const badgeCls = m.vp_ok && m.makro_ok ? 'pill-ok' : 'pill-info';
   document.getElementById('panel-1').innerHTML = `
@@ -903,7 +1035,6 @@ function renderAll() {
       <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, m.naechste_wid_pct * 35)}%;background:${t.green}"></div></div></div>
   `;
 
-  // Panel 3: Footprint
   document.getElementById('p3-poc').textContent = `POC ${fmt(m.poc)}`;
   const maxBinVol = Math.max(...m.footprint.map(b => Math.max(b.buy_vol, b.sell_vol)), 1);
   document.getElementById('panel-3').innerHTML = m.footprint.map(b => {
@@ -919,7 +1050,6 @@ function renderAll() {
     </div>`;
   }).join('');
 
-  // Panel 4: Position & Töpfe
   const bucketRows = m.buckets.map(b => {
     if (b.status === 'INVESTIERT') {
       return `<tr><td>${b.name}</td><td><span class="pill-ok">LONG</span></td><td>SL ${fmt(b.sl)}</td><td class="${b.pnl >= 0 ? 'pos' : 'neg'}" style="font-weight:700">${b.pnl >= 0 ? '+' : ''}${fmt(b.pnl)} $</td></tr>`;
@@ -928,14 +1058,13 @@ function renderAll() {
   }).join('');
 
   document.getElementById('panel-4').innerHTML = `
-    <div class="kv"><span class="mut">BROKER-SYNC</span><span class="pill-ok">VERBUNDEN</span></div>
+    <div class="kv"><span class="mut">BROKER-SYNC</span><span class="pill-ok">ALPACA LIVE</span></div>
     <div class="kv"><span class="mut">BUDGET-GESAMT</span><span style="font-weight:700">${fmt(DATA.gesamt_wert)} $</span></div>
     <div class="kv"><span class="mut">FREIES CASH</span><span class="acc" style="font-weight:700">${fmt(DATA.gesamt_cash)} $</span></div>
     <div style="margin:6px 0 4px 0;color:var(--accent);font-weight:700;font-size:10px;">STRATEGIE-TÖPFE (${m.symbol}):</div>
     <table><tr><th>Strategie</th><th>Status</th><th>SL / Cash</th><th>PnL</th></tr>${bucketRows}</table>
   `;
 
-  // Panel 5: Liquiditäts-Wände
   document.getElementById('p5-count').textContent = `${m.waende.length} ZONEN`;
   document.getElementById('panel-5').innerHTML = `
     <table>
@@ -950,7 +1079,6 @@ function renderAll() {
     </table>
   `;
 
-  // Panel 6: Performance & Equity
   document.getElementById('p6-pnl').textContent = `${DATA.gesamt_pct >= 0 ? '+' : ''}${fmt(DATA.gesamt_pct)} %`;
   const eq = DATA.equity_punkte;
   const minE = Math.min(...eq) * 0.999, maxE = Math.max(...eq) * 1.001;
@@ -979,7 +1107,6 @@ function renderAll() {
     </svg>
   `;
 
-  // Panel 7: 7-Märkte-Matrix
   document.getElementById('panel-8').innerHTML = `
     <table>
       <tr><th>Markt</th><th>Kurs</th><th>POC</th><th>Pos</th><th>PnL</th></tr>
@@ -997,7 +1124,6 @@ function renderAll() {
     </table>
   `;
 
-  // Panel 8: Trend-Treiber
   document.getElementById('p9-score').textContent = `${m.treiber_score}/100`;
   document.getElementById('panel-9').innerHTML = `
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
@@ -1015,7 +1141,6 @@ function renderAll() {
     </table>
   `;
 
-  // Panel 9: Momentum & Orderflow
   document.getElementById('panel-10').innerHTML = `
     <table>
       <tr><th>Metrik</th><th>Wert</th><th>Signal</th></tr>
@@ -1027,7 +1152,6 @@ function renderAll() {
     </table>
   `;
 
-  // Panel 10: Makro & Geldrotation
   document.getElementById('p11-bias').textContent = DATA.dxy.makro_ok ? 'RISK-ON' : 'DXY STARK';
   document.getElementById('panel-11').innerHTML = `
     <div class="kv"><span class="mut">US-DOLLAR (DXY)</span><span style="font-weight:700">${DATA.dxy.kurs}</span></div>
@@ -1037,11 +1161,15 @@ function renderAll() {
     <div class="kv"><span class="mut">US TECH (15:30)</span><span class="acc" style="font-weight:700">NVDA • QQQM</span></div>
   `;
 
-  // Panel 11: Ereignisse
   document.getElementById('panel-12').innerHTML = DATA.ereignisse.map(e => {
     const col = e.typ === 'PROFIT' ? 'pos' : (e.typ === 'STOP' ? 'neg' : (e.typ === 'SCAN' ? 'acc' : 'gld'));
     return `<div class="log-item"><span class="mut">${e.zeit}</span> <span class="${col}" style="font-weight:700">[${e.typ}]</span> ${e.text}</div>`;
   }).join('');
+
+  Object.entries(scrollState).forEach(([id, top]) => {
+    const el = document.getElementById(id);
+    if (el) el.scrollTop = top;
+  });
 
   renderChart(m);
 }
@@ -1051,7 +1179,7 @@ mainCanvas.addEventListener('mousemove', e => {
   const m = DATA.maerkte[activeSym];
   if (!m || !m.kerzen) return;
   const rect = mainCanvas.getBoundingClientRect();
-  const padR = 62;
+  const padR = 64;
   const usableW = rect.width - padR - 12;
   const relX = e.clientX - rect.left - 10;
   const idx = Math.floor((relX / usableW) * m.kerzen.length);
@@ -1066,11 +1194,11 @@ mainCanvas.addEventListener('mouseleave', () => {
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'F1') { e.preventDefault(); alert('QUANT DESK Shortcuts:\\nF2: EMA 9/21 ein/aus\\nF3: Nächster Markt\\nF7: Farb-Theme wechseln\\nF9: Auto-Reload (60s) ein/aus\\nF11: Vollbild'); }
+  if (e.key === 'F1') { e.preventDefault(); alert('QUANT DESK LIVE Shortcuts:\nF2: EMA 9/21 ein/aus\nF3: Nächster Markt\nF7: Farb-Theme wechseln\nF9: Live-Stream (5s) pausieren/fortsetzen\nF11: Vollbild'); }
   if (e.key === 'F2') { e.preventDefault(); showEmas = !showEmas; renderChart(DATA.maerkte[activeSym]); }
   if (e.key === 'F3') { e.preventDefault(); const idx = (SYMBOLS.indexOf(activeSym) + 1) % SYMBOLS.length; selectAsset(SYMBOLS[idx]); }
   if (e.key === 'F7') { e.preventDefault(); cycleTheme(); }
-  if (e.key === 'F9') { e.preventDefault(); autoReload = !autoReload; if (autoReload) setTimeout(() => location.reload(), 60000); alert('Auto-Reload (60s): ' + (autoReload ? 'AN' : 'AUS')); }
+  if (e.key === 'F9') { e.preventDefault(); toggleLive(); }
 });
 
 window.addEventListener('resize', () => renderChart(DATA.maerkte[activeSym]));
@@ -1081,15 +1209,48 @@ renderAll();
 """
 
 
-def baue_terminal():
-    daten = lade_terminal_daten()
-    html_code = HTML_TEMPLATE.replace("__DATA_JSON__", json.dumps(daten))
-    with open(HTML_DATEI, "w", encoding="utf-8") as f:
-        f.write(html_code)
-    pfad = os.path.abspath(HTML_DATEI)
-    print(f"QUANT DESK Terminal aktualisiert: {pfad}")
-    webbrowser.open("file://" + pfad)
+class LiveTerminalHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/api/live"):
+            payload = json.dumps(lade_terminal_daten()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if self.path == "/" or self.path.startswith("/index.html"):
+            initial_json = json.dumps(lade_terminal_daten())
+            html = HTML_TEMPLATE.replace('"__DATA_JSON__"', initial_json).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def starte_live_server():
+    url = f"http://{HOST}:{PORT}"
+    print(f"QUANT DESK Live-Server startet auf {url} (5-Sekunden-Tick + 60s Cloud-Sync)...")
+    print("Lasse dieses Fenster in PyCharm einfach laufen, solange du das Live-Terminal nutzt.")
+    server = ThreadingHTTPServer((HOST, PORT), LiveTerminalHandler)
+    threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nLive-Server beendet.")
+        server.server_close()
 
 
 if __name__ == "__main__":
-    baue_terminal()
+    starte_live_server()
