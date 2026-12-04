@@ -1,5 +1,5 @@
+from collections import defaultdict
 import json
-import math
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -9,12 +9,7 @@ from strategies.bollinger_strategy import bollinger_lower
 from strategies.price_action_vp import generiere_pa_vp_signale
 
 STARTKAPITAL = 90_000.0
-GEBUEHR_PCT = 0.0005          # 0,05 % Gebühren + Slippage pro Ausführung
-ATR_STOP_MULTIPLIKATOR = 2.0
-MIN_TRAILING_SL = 0.015
-MAX_TRAILING_SL = 0.045
-TEILGEWINN_TRIGGER = 0.020
-TEILGEWINN_ANTEIL = 0.50
+GEBUEHR_PCT = 0.0005  # 0,05 % Gebühren + Slippage pro Ausführung
 ZIEL_ATR_PCT = 0.015
 
 ASSETS = {
@@ -56,8 +51,8 @@ def ziel_gewichtung() -> dict[str, float]:
     return gewichte
 
 
-def lade_backtest_daten() -> tuple[dict[str, pd.DataFrame], pd.Series]:
-    print("Lade 90-Tage-Marktdaten & US-Dollar-Index (DXY) für den Vergleich...")
+def lade_backtest_daten() -> dict[str, pd.DataFrame]:
+    print("Lade 90-Tage-Marktdaten & US-Dollar-Index (DXY) für Stufe-6-Test...")
     dxy_raw = yf.Ticker("DX-Y.NYB").history(period="180d", interval="1d")["Close"].dropna()
     dxy_raw.index = dxy_raw.index.tz_localize(None)
     dxy_sma50 = dxy_raw.rolling(50).mean()
@@ -82,23 +77,29 @@ def lade_backtest_daten() -> tuple[dict[str, pd.DataFrame], pd.Series]:
         df_4h["BB_LOW"] = bollinger_lower(close, 20, 1.5)
         df_4h["ATR_PCT"] = berechne_atr_serie(df_4h, 14)
 
-        # Übergeordneter Tages-Trend ohne Lookahead-Bias (.shift(1))
         daily_close = df_1h["Close"].resample("1D").last().dropna()
         daily_ema21_prev = ema(daily_close, 21).shift(1)
         d1_map = daily_ema21_prev.reindex(df_4h.index.floor("D")).ffill()
         df_4h["D1_EMA21"] = d1_map.values
         df_4h["D1_OK"] = (df_4h["Close"] > df_4h["D1_EMA21"]).fillna(True)
 
-        # DXY-Filter auf 4h-Raster mappen
         dxy_mapped = dxy_ok_daily.reindex(df_4h.index.floor("D")).ffill().fillna(True)
         df_4h["DXY_OK"] = dxy_mapped.values if cfg["dxy_filter"] else True
 
         daten_map[sym] = df_4h
 
-    return daten_map, dxy_ok_daily
+    return daten_map
 
 
-def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> dict:
+def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], modus: str) -> dict:
+    """
+    modus:
+      - 'stufe2': Aktueller Live-Stand (ATR 2.0x [1,5-4,5%], 50% TP ab +2,0%, D1-Filter)
+      - 'stufe6': Stufe 2 + Pullback-Bremse (2 Kerzen über EMA21) + Bollinger ohne POC-Bremse
+    """
+    atr_mult, min_sl, max_sl = 2.0, 0.015, 0.045
+    tp_trigger, tp_anteil = 0.020, 0.50
+
     gewichte = ziel_gewichtung()
     buckets = {
         k: {"cash": round(STARTKAPITAL * w, 2), "pos": None, "trades": 0}
@@ -111,6 +112,8 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
     equity_curve = []
     abgeschlossene_pnls = []
     teilgewinne_count = 0
+    asset_stats = defaultdict(lambda: {"pnl": 0.0, "trades": 0, "wins": 0})
+    strat_stats = defaultdict(lambda: {"pnl": 0.0, "trades": 0, "wins": 0})
 
     for ts in alle_zeitstempel:
         trade_geschlossen = False
@@ -127,29 +130,52 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
 
             row = df.iloc[idx_pos]
             prev = df.iloc[idx_pos - 1]
-            o_p = float(row["Open"])
-            h_p = float(row["High"])
-            l_p = float(row["Low"])
-            c_p = float(row["Close"])
+            prev2 = df.iloc[idx_pos - 2]
+            o_p, h_p, l_p, c_p = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
             letzte_kurse[sym] = c_p
 
             atr_pct = float(row["ATR_PCT"])
-            dyn_sl_pct = min(MAX_TRAILING_SL, max(MIN_TRAILING_SL, atr_pct * ATR_STOP_MULTIPLIKATOR)) if pro_modus else 0.025
-            size_faktor = min(1.0, max(0.45, ZIEL_ATR_PCT / atr_pct)) if (pro_modus and atr_pct > 0) else 1.0
+            dyn_sl_pct = min(max_sl, max(min_sl, atr_pct * atr_mult))
+            size_faktor = min(1.0, max(0.45, ZIEL_ATR_PCT / atr_pct)) if atr_pct > 0 else 1.0
 
             poc_ok = c_p > float(row["POC"]) if pd.notna(row["POC"]) else True
             delta_ok = float(row["Delta"]) > 0 if pd.notna(row["Delta"]) else True
-            d1_ok = bool(row["D1_OK"]) if pro_modus else True
+            d1_ok = bool(row["D1_OK"])
             makro_ok = bool(row["DXY_OK"])
             basis_filter = poc_ok and delta_ok and d1_ok and makro_ok
 
             ema_cross = (prev["EMA9"] <= prev["EMA21"]) and (row["EMA9"] > row["EMA21"])
-            ema_pullback = (
-                c_p > row["SMA100"]
-                and row["EMA9"] > row["EMA21"]
-                and prev["Close"] <= prev["EMA21"]
-                and c_p > row["EMA21"]
-            )
+
+            if modus == "stufe2":
+                ema_pullback = (
+                    c_p > row["SMA100"]
+                    and row["EMA9"] > row["EMA21"]
+                    and prev["Close"] <= prev["EMA21"]
+                    and c_p > row["EMA21"]
+                )
+                bb_kauf = (
+                    (c_p > row["SMA100"])
+                    and (prev["Close"] <= prev["BB_LOW"])
+                    and (c_p > row["BB_LOW"])
+                    and basis_filter
+                )
+            else:  # stufe6
+                ema_pullback = (
+                    c_p > row["SMA100"]
+                    and row["EMA9"] > row["EMA21"]
+                    and row["EMA9"] > prev["EMA9"]
+                    and prev2["Close"] <= prev2["EMA21"]
+                    and prev["Close"] > prev["EMA21"]
+                    and c_p > row["EMA21"]
+                )
+                bb_kauf = (
+                    (c_p > row["SMA100"])
+                    and (prev["Close"] <= prev["BB_LOW"])
+                    and (c_p > row["BB_LOW"])
+                    and delta_ok
+                    and d1_ok
+                    and makro_ok
+                )
 
             strat_signale = {
                 "Fast EMA (9/21)": (
@@ -161,7 +187,7 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                     (prev["RSI14"] >= 75) and (row["RSI14"] < 75),
                 ),
                 "Bollinger Rebound": (
-                    (c_p > row["SMA100"]) and (prev["Close"] <= prev["BB_LOW"]) and (c_p > row["BB_LOW"]) and basis_filter,
+                    bb_kauf,
                     c_p < row["SMA100"],
                 ),
             }
@@ -172,7 +198,6 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                 pos = b["pos"]
 
                 if pos is not None:
-                    # 1) Stop-Loss im Kerzen-Tief prüfen
                     if l_p <= pos["sl"]:
                         exit_p = min(o_p, pos["sl"]) * (1 - GEBUEHR_PCT)
                         erloes = pos["units"] * exit_p
@@ -181,14 +206,21 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                         b["pos"] = None
                         b["trades"] += 1
                         abgeschlossene_pnls.append(pnl)
+                        asset_stats[sym]["pnl"] += pnl
+                        asset_stats[sym]["trades"] += 1
+                        if pnl > 0:
+                            asset_stats[sym]["wins"] += 1
+                        strat_stats[strat_name]["pnl"] += pnl
+                        strat_stats[strat_name]["trades"] += 1
+                        if pnl > 0:
+                            strat_stats[strat_name]["wins"] += 1
                         trade_geschlossen = True
                         continue
 
-                    # 2) Pro-Modus: 50-%-Teilgewinn ab +2,0 % + Break-Even-Stop
-                    if pro_modus and not pos["tp_done"] and h_p >= pos["entry"] * (1 + TEILGEWINN_TRIGGER):
-                        tp_kurs = max(o_p, pos["entry"] * (1 + TEILGEWINN_TRIGGER)) * (1 - GEBUEHR_PCT)
-                        verkauf_units = pos["units"] * TEILGEWINN_ANTEIL
-                        teil_invest = pos["investiert"] * TEILGEWINN_ANTEIL
+                    if not pos["tp_done"] and h_p >= pos["entry"] * (1 + tp_trigger):
+                        tp_kurs = max(o_p, pos["entry"] * (1 + tp_trigger)) * (1 - GEBUEHR_PCT)
+                        verkauf_units = pos["units"] * tp_anteil
+                        teil_invest = pos["investiert"] * tp_anteil
                         erloes = verkauf_units * tp_kurs
                         pnl = erloes - teil_invest
 
@@ -197,11 +229,16 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                         pos["units"] -= verkauf_units
                         pos["investiert"] -= teil_invest
                         pos["tp_done"] = True
-                        pos["sl"] = max(pos["sl"], pos["entry"] * 1.001)
+                        pos["sl"] = max(pos["sl"], pos["entry"] * 1.0015)
                         abgeschlossene_pnls.append(pnl)
+                        asset_stats[sym]["pnl"] += pnl
+                        asset_stats[sym]["trades"] += 1
+                        asset_stats[sym]["wins"] += 1
+                        strat_stats[strat_name]["pnl"] += pnl
+                        strat_stats[strat_name]["trades"] += 1
+                        strat_stats[strat_name]["wins"] += 1
                         teilgewinne_count += 1
 
-                    # 3) Reguläres Verkaufssignal am Kerzen-Close
                     if verkauf_sig:
                         exit_p = c_p * (1 - GEBUEHR_PCT)
                         erloes = pos["units"] * exit_p
@@ -210,6 +247,14 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                         b["pos"] = None
                         b["trades"] += 1
                         abgeschlossene_pnls.append(pnl)
+                        asset_stats[sym]["pnl"] += pnl
+                        asset_stats[sym]["trades"] += 1
+                        if pnl > 0:
+                            asset_stats[sym]["wins"] += 1
+                        strat_stats[strat_name]["pnl"] += pnl
+                        strat_stats[strat_name]["trades"] += 1
+                        if pnl > 0:
+                            strat_stats[strat_name]["wins"] += 1
                         trade_geschlossen = True
                     else:
                         neuer_sl = c_p * (1 - pos["sl_pct"])
@@ -230,7 +275,6 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                         "tp_done": False,
                     }
 
-        # Sofort-Zinseszins nach geschlossenen Trades
         if trade_geschlossen:
             freie_keys = [k for k, b in buckets.items() if b["pos"] is None]
             if len(freie_keys) >= 2:
@@ -239,7 +283,6 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
                 for k in freie_keys:
                     buckets[k]["cash"] = freies_cash * (gewichte[k] / summe_w)
 
-        # Aktuelles Gesamt-Equity protokollieren
         ges_wert = 0.0
         for k, b in buckets.items():
             sym_k = k.split(" | ")[0]
@@ -278,19 +321,20 @@ def simuliere_portfolio(daten_map: dict[str, pd.DataFrame], pro_modus: bool) -> 
         "profit_faktor": round(profit_faktor, 2),
         "max_dd_pct": round(max_dd, 2),
         "equity": equity_curve,
+        "asset_stats": dict(asset_stats),
+        "strat_stats": dict(strat_stats),
     }
 
 
-def schreibe_vergleichs_html(alt: dict, neu: dict):
-    labels = json.dumps([x[0] for x in neu["equity"]])
-    alt_vals = json.dumps([x[1] for x in alt["equity"]])
-    neu_vals = json.dumps([x[1] for x in neu["equity"]])
+def schreibe_vergleichs_html(s2: dict, s6: dict):
+    s2_vals = json.dumps([x[1] for x in s2["equity"]])
+    s6_vals = json.dumps([x[1] for x in s6["equity"]])
 
     html = f"""<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<title>90-Tage Backtest: Basis vs. Pro-Engine</title>
+<title>90-Tage Backtest: Stufe 2 vs. Stufe 6</title>
 <style>
   body {{ background:#080c14; color:#f1f5f9; font-family:Inter,system-ui,sans-serif; padding:24px; }}
   h1 {{ color:#38bdf8; margin-bottom:6px; }}
@@ -303,23 +347,23 @@ def schreibe_vergleichs_html(alt: dict, neu: dict):
 </head>
 <body>
   <h1>90-Tage Portfolio-Backtest (90.000 $ Startkapital • inkl. 0,05 % Gebühren)</h1>
-  <div style="color:#94a3b8;">Grün = Pro-Engine (ATR-Stop + 50% Teilgewinn + Break-Even + D1-Filter) | Grau = Basis-Engine (Fix 2,5% Stop)</div>
+  <div style="color:#94a3b8;">Grün = Stufe 6 (2-Kerzen Pullback-Bremse + Bollinger Rebound aktiv) | Grau = Stufe 2</div>
   <div class="grid">
-    <div class="card"><div class="lbl">Pro Endkapital</div><div class="val">{neu['endkapital']:,.2f} $ ({neu['rendite_pct']:+.2f} %)</div></div>
-    <div class="card"><div class="lbl">Trefferquote (Pro vs. Alt)</div><div class="val">{neu['win_rate']} % vs. {alt['win_rate']} %</div></div>
-    <div class="card"><div class="lbl">Profit-Faktor</div><div class="val">{neu['profit_faktor']} (Alt: {alt['profit_faktor']})</div></div>
-    <div class="card"><div class="lbl">Max. Drawdown</div><div class="val" style="color:#fbbf24;">{neu['max_dd_pct']} % (Alt: {alt['max_dd_pct']} %)</div></div>
+    <div class="card"><div class="lbl">Stufe-6 Endkapital</div><div class="val">{s6['endkapital']:,.2f} $ ({s6['rendite_pct']:+.2f} %)</div></div>
+    <div class="card"><div class="lbl">Trefferquote (S6 vs. S2)</div><div class="val">{s6['win_rate']} % vs. {s2['win_rate']} %</div></div>
+    <div class="card"><div class="lbl">Profit-Faktor</div><div class="val">{s6['profit_faktor']} (S2: {s2['profit_faktor']})</div></div>
+    <div class="card"><div class="lbl">Max. Drawdown</div><div class="val" style="color:#fbbf24;">{s6['max_dd_pct']} % (S2: {s2['max_dd_pct']} %)</div></div>
   </div>
   <canvas id="c"></canvas>
 <script>
-  const labels = {labels}, altV = {alt_vals}, neuV = {neu_vals};
+  const s2V = {s2_vals}, s6V = {s6_vals};
   const cv = document.getElementById('c');
   cv.width = cv.clientWidth * 2; cv.height = 840;
   const ctx = cv.getContext('2d'); ctx.scale(2, 2);
   const W = cv.clientWidth, H = 420, pad = 55;
-  const all = [...altV, ...neuV];
+  const all = [...s2V, ...s6V];
   const minV = Math.min(...all) * 0.998, maxV = Math.max(...all) * 1.002;
-  const xOf = i => pad + (i / (neuV.length - 1)) * (W - pad - 20);
+  const xOf = i => pad + (i / (s6V.length - 1)) * (W - pad - 20);
   const yOf = v => H - 30 - ((v - minV) / (maxV - minV)) * (H - 55);
 
   ctx.strokeStyle = 'rgba(255,255,255,0.06)';
@@ -335,8 +379,8 @@ def schreibe_vergleichs_html(alt: dict, neu: dict):
     arr.forEach((v, i) => i === 0 ? ctx.moveTo(xOf(i), yOf(v)) : ctx.lineTo(xOf(i), yOf(v)));
     ctx.stroke();
   }}
-  drawLine(altV, '#64748b', 1.8);
-  drawLine(neuV, '#10b981', 2.6);
+  drawLine(s2V, '#64748b', 1.8);
+  drawLine(s6V, '#10b981', 2.6);
 </script>
 </body>
 </html>"""
@@ -345,22 +389,37 @@ def schreibe_vergleichs_html(alt: dict, neu: dict):
 
 
 if __name__ == "__main__":
-    daten_map, _ = lade_backtest_daten()
-    alt_res = simuliere_portfolio(daten_map, pro_modus=False)
-    neu_res = simuliere_portfolio(daten_map, pro_modus=True)
-    schreibe_vergleichs_html(alt_res, neu_res)
+    daten_map = lade_backtest_daten()
+    s2_res = simuliere_portfolio(daten_map, modus="stufe2")
+    s6_res = simuliere_portfolio(daten_map, modus="stufe6")
+    schreibe_vergleichs_html(s2_res, s6_res)
 
-    print("\n" + "=" * 78)
-    print("90-TAGE BACKTEST VERGLEICH (90.000 $ | 7 MÄRKTE | 21 TÖPFE | INKL. 0,05 % FEES)")
-    print("=" * 78)
-    print(f"{'Kennzahl':<26} | {'Basis-Engine (Alt)':>22} | {'Pro-Engine (Neu)':>22}")
-    print("-" * 78)
-    print(f"{'Endkapital':<26} | {alt_res['endkapital']:>20,.2f} $ | {neu_res['endkapital']:>20,.2f} $")
-    print(f"{'Nettogewinn ($)':<26} | {alt_res['nettogewinn']:>+20,.2f} $ | {neu_res['nettogewinn']:>+20,.2f} $")
-    print(f"{'Rendite (90 Tage)':<26} | {alt_res['rendite_pct']:>+20.2f} % | {neu_res['rendite_pct']:>+20.2f} %")
-    print(f"{'Trefferquote':<26} | {alt_res['win_rate']:>20.1f} % | {neu_res['win_rate']:>20.1f} %")
-    print(f"{'Profit-Faktor':<26} | {alt_res['profit_faktor']:>22.2f} | {neu_res['profit_faktor']:>22.2f}")
-    print(f"{'Max. Drawdown':<26} | {alt_res['max_dd_pct']:>20.2f} % | {neu_res['max_dd_pct']:>20.2f} %")
-    print(f"{'Trades / Teilgewinne':<26} | {alt_res['trades']:>15} / {'0':>4} | {neu_res['trades']:>15} / {neu_res['teilgewinne']:>4}")
-    print("=" * 78)
-    print("Vergleichs-Chart gespeichert in: portfolio_equity.html\n")
+    print("\n" + "=" * 82)
+    print("90-TAGE VERGLEICH: STUFE 2 (AKTUELL) VS. STUFE 6 (PULLBACK-BREMSE + BB)")
+    print("=" * 82)
+    print(f"{'Kennzahl':<26} | {'Stufe 2 (Aktuell)':>24} | {'Stufe 6 (Feinschliff)':>24}")
+    print("-" * 82)
+    print(f"{'Endkapital':<26} | {s2_res['endkapital']:>22,.2f} $ | {s6_res['endkapital']:>22,.2f} $")
+    print(f"{'Nettogewinn ($)':<26} | {s2_res['nettogewinn']:>+22,.2f} $ | {s6_res['nettogewinn']:>+22,.2f} $")
+    print(f"{'Rendite (90 Tage)':<26} | {s2_res['rendite_pct']:>+22.2f} % | {s6_res['rendite_pct']:>+22.2f} %")
+    print(f"{'Trefferquote':<26} | {s2_res['win_rate']:>22.1f} % | {s6_res['win_rate']:>22.1f} %")
+    print(f"{'Profit-Faktor':<26} | {s2_res['profit_faktor']:>24.2f} | {s6_res['profit_faktor']:>24.2f}")
+    print(f"{'Max. Drawdown':<26} | {s2_res['max_dd_pct']:>22.2f} % | {s6_res['max_dd_pct']:>22.2f} %")
+    print(f"{'Trades / Teilgewinne':<26} | {s2_res['trades']:>17} / {s2_res['teilgewinne']:>4} | {s6_res['trades']:>17} / {s6_res['teilgewinne']:>4}")
+
+    print("\n" + "-" * 82)
+    print("DIAGNOSE PRO MARKT (STUFE 2 vs. STUFE 6)")
+    print("-" * 82)
+    for sym in ASSETS:
+        a2 = s2_res["asset_stats"].get(sym, {"pnl": 0.0, "trades": 0, "wins": 0})
+        a6 = s6_res["asset_stats"].get(sym, {"pnl": 0.0, "trades": 0, "wins": 0})
+        print(f"• {sym:<10} | S2: {a2['pnl']:>+8.2f} $ ({a2['trades']:>2} Tr) | S6: {a6['pnl']:>+8.2f} $ ({a6['trades']:>2} Tr)")
+
+    print("\n" + "-" * 82)
+    print("DIAGNOSE PRO STRATEGIE (STUFE 2 vs. STUFE 6)")
+    print("-" * 82)
+    for st in STRATEGIE_GEWICHTUNG:
+        st2 = s2_res["strat_stats"].get(st, {"pnl": 0.0, "trades": 0, "wins": 0})
+        st6 = s6_res["strat_stats"].get(st, {"pnl": 0.0, "trades": 0, "wins": 0})
+        print(f"• {st:<20} | S2: {st2['pnl']:>+8.2f} $ ({st2['trades']:>2} Tr) | S6: {st6['pnl']:>+8.2f} $ ({st6['trades']:>2} Tr)")
+    print("=" * 82)

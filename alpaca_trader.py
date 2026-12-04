@@ -121,7 +121,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "SwingTerminalBot245/11.0",
+        "User-Agent": "SwingTerminalBot245/12.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -317,7 +317,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "SwingTerminalBot245/11.0",
+            "User-Agent": "SwingTerminalBot245/12.0",
         },
     )
     try:
@@ -355,7 +355,7 @@ def neues_portfolio(bestehende_buckets: dict | None = None) -> dict:
             buckets[key] = {
                 "cash": round(freies_start_cash * anteil_norm, 2),
                 "position": None,
-                "trades": bestehende_buckets.get(key, {}).get("trades", 0) if bestehende_buckets else 0,
+                "trades": bestehende_buckets[key].get("trades", 0) if bestehende_buckets else 0,
             }
 
     return {
@@ -439,7 +439,7 @@ if len(dxy_raw) > 50:
         else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Krypto & Tech aktiv)"
     )
 
-# 3. Marktdaten (inkl. Pre/After-Market), Multi-Timeframe-Trend, ATR-Stop & Signale berechnen
+# 3. Marktdaten (inkl. Pre/After-Market), Multi-Timeframe-Trend, ATR-Stop & Stufe-6-Signale
 markt_daten = {}
 signale = {}
 neuester_zeitstempel = str(pd.Timestamp.now())
@@ -469,7 +469,6 @@ for symbol, asset_cfg in ASSETS.items():
     kerzen_zeit = str(daten.index[-1])
     neuester_zeitstempel = kerzen_zeit
 
-    # Übergeordneter Tages-Trend (Daily Close > Daily EMA 21) als Multi-Timeframe-Filter
     daily_close = daten_1h["Close"].resample("1D").last().dropna()
     if len(daily_close) >= 21:
         daily_ema21 = float(ema(daily_close, 21).iloc[-1])
@@ -538,7 +537,9 @@ for symbol, asset_cfg in ASSETS.items():
     ema_pullback_kauf = (
         live_kurs > sma_100.iloc[-1]
         and ema_9.iloc[-1] > ema_21.iloc[-1]
-        and close.iloc[-2] <= ema_21.iloc[-2]
+        and ema_9.iloc[-1] > ema_9.iloc[-2]
+        and close.iloc[-3] <= ema_21.iloc[-3]
+        and close.iloc[-2] > ema_21.iloc[-2]
         and live_kurs > ema_21.iloc[-1]
     )
 
@@ -580,8 +581,9 @@ for symbol, asset_cfg in ASSETS.items():
             live_kurs > sma_100.iloc[-1]
             and close.iloc[-2] <= bb_low.iloc[-2]
             and live_kurs > bb_low.iloc[-1]
+            and delta_aktuell > 0
+            and daily_trend_ok
             and makro_ok
-            and vp_delta_ok
         ),
         "verkauf": live_kurs < sma_100.iloc[-1],
         "info": f"BB-Low: {bb_low.iloc[-1]:.2f} $ | {vp_status}",
@@ -679,7 +681,6 @@ for key, bucket in konto["buckets"].items():
 
         # --- KRYPTO (24/7) ---
         if is_crypto:
-            # 1) 50-%-Teilgewinnmitnahme ab +2,0 % + Break-Even-Stop
             if not teilgewinn_aktiv and rendite_pct >= TEILGEWINN_TRIGGER:
                 verfuegbar = hole_verfuegbare_crypto_menge(symbol)
                 gesamt_units = min(float(pos["units"]), verfuegbar) if verfuegbar > 0 else float(pos["units"])
@@ -723,7 +724,6 @@ for key, bucket in konto["buckets"].items():
                             f"• Restposition läuft risikofrei weiter (Break-Even SL: **{pos['trailing_sl']:.2f} $**)"
                         )
 
-            # 2) Vollständiger Ausstieg bei Stop-Loss oder Verkaufssignal
             stop_ausgeloest = aktueller_kurs <= float(pos["trailing_sl"])
             if stop_ausgeloest or sig["verkauf"]:
                 grund = (
@@ -772,7 +772,7 @@ for key, bucket in konto["buckets"].items():
                     pos["trailing_sl"] = neuer_sl
             continue
 
-        # --- US-AKTIEN & EDELMETALL-ETFs (24/5: Asien, Europa, US-Hauptbörse & After-Hours) ---
+        # --- US-AKTIEN & EDELMETALL-ETFs (24/5) ---
         sl_order_id = pos.get("sl_order_id")
         sl_status_info = alpaca_request(f"{TRADING_URL}/orders/{sl_order_id}") if sl_order_id else {}
 
@@ -814,13 +814,11 @@ for key, bucket in konto["buckets"].items():
         if sl_status_info.get("stop_price"):
             pos["trailing_sl"] = max(float(pos["trailing_sl"]), round(float(sl_status_info["stop_price"]), 2))
 
-        # 1) 50-%-Teilgewinnmitnahme ab +2,0 % + Break-Even-Stop für ETFs/Aktien
         if not teilgewinn_aktiv and rendite_pct >= TEILGEWINN_TRIGGER and handel_erlaubt:
             akt_units = int(pos["units"])
             be_stop = round(entry_price * 1.001, 2)
 
             if akt_units < 2:
-                # Bei nur 1 Aktie zumindest Break-Even-Stop aktivieren
                 pos["teilgewinn_genommen"] = True
                 pos["trailing_sl"] = max(float(pos["trailing_sl"]), be_stop)
                 meldungen.append(
@@ -882,12 +880,10 @@ for key, bucket in konto["buckets"].items():
                         f"• Rest ({neue_units} Stk) läuft risikofrei weiter (Break-Even SL: **{pos['trailing_sl']:.2f} $**)"
                     )
                 else:
-                    # Falls Extended-Hours-Limit nicht sofort griff: Server-Stop für volle Stückzahl wiederherstellen
                     neue_sl_id, _ = platziere_server_trailing_stop(symbol, akt_units, sl_anteil)
                     pos["sl_order_id"] = neue_sl_id
                     print(f"Hinweis [{key}]: Teilgewinn-Order pausiert ({order_msg}).")
 
-        # 2) Trailing-Stop lokal nachziehen & 24/5-Ausstieg prüfen
         neuer_sl_lokal = round(aktueller_kurs * (1 - sl_anteil), 2)
         if neuer_sl_lokal > float(pos["trailing_sl"]):
             pos["trailing_sl"] = neuer_sl_lokal
@@ -950,7 +946,7 @@ for key, bucket in konto["buckets"].items():
                 f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
             )
 
-    # --- KAUFSIGNAL (24/7 Krypto + 24/5 Alle Sessions mit D1-Trend & ATR-Stop) ---
+    # --- KAUFSIGNAL ---
     elif sig["kauf"] and bucket["cash"] >= 10.0:
         if not handel_erlaubt:
             print(f"Hinweis [{key}]: Kaufsignal aktiv, warte auf Session-Start ({session_name}).")
@@ -1116,7 +1112,7 @@ kurse_text = " | ".join(
     for sym, info in markt_daten.items()
 )
 
-print(f"\n=== 24/7 + 24/5 Pro-Trader (ATR-Stop + 50% Teilgewinn + D1-Filter) | Stand: {neuester_zeitstempel} ===")
+print(f"\n=== 24/7 + 24/5 Pro-Trader (Stufe 6: Pullback-Bremse + Bollinger Rebound) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
 print(f"Aktive Session:         {markt_text}")
 print(f"Live-Kurse & ATR-SL:    {kurse_text}")

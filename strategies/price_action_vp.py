@@ -46,16 +46,12 @@ def berechne_volume_profile(
 def generiere_pa_vp_signale(
     daten_basis: pd.DataFrame, vp_lookback_bars: int = 120, timeframe: str = "4h"
 ) -> pd.DataFrame:
-    """
-    Erzeugt 4h- oder 1h-Kerzen inkl. intrabar Footprint-Delta, Cumulative Volume Delta (CVD),
-    rollierendem Volume Profile (POC/VAL/VAH), Liquidity Sweeps und Fair Value Gaps (FVG).
-    """
+    """Erzeugt 4h- oder 1h-Kerzen inkl. intrabar Footprint-Delta, CVD und rollierendem Volume Profile."""
     df_sub = daten_basis.copy()
     if df_sub.index.tz is not None:
         df_sub.index = df_sub.index.tz_localize(None)
     df_sub = df_sub.sort_index()
 
-    # Intrabar Kauf-/Verkaufsdruck-Proxy (-1 = reiner Verkaufsdruck, +1 = reiner Kaufdruck)
     span = (df_sub["High"] - df_sub["Low"]).replace(0, np.nan)
     close_pos = ((df_sub["Close"] - df_sub["Low"]) / span).fillna(0.5)
     df_sub["Bar_Delta"] = (2.0 * close_pos - 1.0) * df_sub["Volume"]
@@ -81,7 +77,6 @@ def generiere_pa_vp_signale(
     df_tf["Swing_High"] = df_tf["High"].rolling(12).max().shift(1)
     df_tf["Trend_Basis"] = df_tf["Close"].rolling(50).mean()
 
-    # Rollierendes Volume Profile (strikt auf abgeschlossenen Kerzen vor der aktuellen Kerze)
     pocs, vals, vahs = [], [], []
     idx_sub = df_sub.index
     for ts in df_tf.index:
@@ -101,3 +96,111 @@ def generiere_pa_vp_signale(
     df_tf["VAL"] = vals
     df_tf["VAH"] = vahs
     return df_tf
+
+
+def berechne_footprint_und_waende(
+    df_1h: pd.DataFrame, df_4h: pd.DataFrame, aktueller_kurs: float, lookback_1h: int = 120
+) -> dict:
+    """
+    Liefert Footprint-Preisbänder (Buy vs. Sell Volumen), Support/Resistance-Wände (Sup/Wid),
+    Absorptions-Score und den prozentualen Abstand zur nächsten Widerstandswand.
+    """
+    sub = df_1h.tail(lookback_1h).copy()
+    if sub.empty:
+        return {"bins": [], "waende": [], "absorption_pct": 50.0, "naechste_wid_pct": 99.0}
+
+    span = (sub["High"] - sub["Low"]).replace(0, np.nan)
+    buy_ratio = ((sub["Close"] - sub["Low"]) / span).fillna(0.5).clip(0.05, 0.95)
+    sub["Buy_Vol"] = sub["Volume"] * buy_ratio
+    sub["Sell_Vol"] = sub["Volume"] * (1.0 - buy_ratio)
+    tp = ((sub["High"] + sub["Low"] + sub["Close"]) / 3.0).to_numpy()
+
+    p_min, p_max = float(sub["Low"].min()), float(sub["High"].max())
+    if p_max <= p_min:
+        p_max = p_min * 1.01
+
+    edges = np.linspace(p_min, p_max, 21)
+    poc_val = float(df_4h["POC"].iloc[-1]) if pd.notna(df_4h["POC"].iloc[-1]) else aktueller_kurs
+    val_val = float(df_4h["VAL"].iloc[-1]) if pd.notna(df_4h["VAL"].iloc[-1]) else p_min
+    vah_val = float(df_4h["VAH"].iloc[-1]) if pd.notna(df_4h["VAH"].iloc[-1]) else p_max
+
+    bins = []
+    poc_bin_idx = 0
+    max_tot_vol = -1.0
+
+    for i in range(20):
+        lo_e, hi_e = float(edges[i]), float(edges[i + 1])
+        mitte = 0.5 * (lo_e + hi_e)
+        mask = (tp >= lo_e) & (tp <= hi_e if i == 19 else tp < hi_e)
+        b_vol = float(sub.loc[mask, "Buy_Vol"].sum())
+        s_vol = float(sub.loc[mask, "Sell_Vol"].sum())
+        tot = b_vol + s_vol
+        if tot > max_tot_vol:
+            max_tot_vol = tot
+            poc_bin_idx = i
+        bins.append({
+            "lo": lo_e,
+            "hi": hi_e,
+            "mitte": mitte,
+            "buy_vol": b_vol,
+            "sell_vol": s_vol,
+            "delta": b_vol - s_vol,
+            "total": tot,
+            "in_va": val_val <= mitte <= vah_val,
+            "is_poc": False,
+        })
+
+    if bins:
+        bins[poc_bin_idx]["is_poc"] = True
+
+    # Support- (Sup) und Widerstands-Wände (Wid) aus Volume Profile & 4h-Swing-Struktur
+    kandidaten = [
+        ("VP-POC", poc_val, 5),
+        ("VP-VAH", vah_val, 4),
+        ("VP-VAL", val_val, 4),
+    ]
+    if len(df_4h) >= 36:
+        kandidaten.extend([
+            ("4h-High (12)", float(df_4h["High"].tail(12).max()), 3),
+            ("4h-Low (12)", float(df_4h["Low"].tail(12).min()), 3),
+            ("4h-High (36)", float(df_4h["High"].tail(36).max()), 4),
+            ("4h-Low (36)", float(df_4h["Low"].tail(36).min()), 4),
+        ])
+
+    waende = []
+    seen_levels = []
+    for quelle, level, staerke in kandidaten:
+        if not np.isfinite(level) or level <= 0:
+            continue
+        if any(abs(level - s) / level < 0.0025 for s in seen_levels):
+            continue
+        seen_levels.append(level)
+        abstand_pct = ((level - aktueller_kurs) / aktueller_kurs) * 100.0
+        typ = "Wid" if level >= aktueller_kurs else "Sup"
+        band = level * 0.0015
+        waende.append({
+            "typ": typ,
+            "quelle": quelle,
+            "spanne": f"{level - band:,.2f} - {level + band:,.2f}",
+            "mitte": round(level, 2),
+            "abstand_pct": round(abstand_pct, 2),
+            "staerke": staerke,
+        })
+
+    waende.sort(key=lambda w: abs(w["abstand_pct"]))
+    wid_abstaende = [w["abstand_pct"] for w in waende if w["typ"] == "Wid" and w["abstand_pct"] > 0.02]
+    naechste_wid_pct = min(wid_abstaende) if wid_abstaende else 99.0
+
+    # Absorptions-Score der letzten 4h-Kerze (0 bis 100 %)
+    last_bar = df_4h.iloc[-1]
+    bar_span = max(float(last_bar["High"] - last_bar["Low"]), 1e-9)
+    close_loc = (float(last_bar["Close"]) - float(last_bar["Low"])) / bar_span
+    rel_vol = float(last_bar.get("Rel_Vol", 1.0))
+    absorption_pct = float(np.clip((close_loc * 0.65 + min(rel_vol / 2.0, 1.0) * 0.35) * 100.0, 5.0, 98.0))
+
+    return {
+        "bins": list(reversed(bins)),  # Höchster Preis oben für Footprint-Darstellung
+        "waende": waende[:8],
+        "absorption_pct": round(absorption_pct, 1),
+        "naechste_wid_pct": round(naechste_wid_pct, 2),
+    }
