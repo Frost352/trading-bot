@@ -64,6 +64,60 @@ def berechne_dynamischen_stop_pct(atr_pct: float) -> float:
     return round(min(0.045, max(0.015, atr_pct * 2.0)), 4)
 
 
+def berechne_wilder_rsi(close: pd.Series, n: int = 2) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0.0).ewm(alpha=1.0 / n, adjust=False).mean()
+    loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / n, adjust=False).mean()
+    rs = gain / loss.replace(0.0, np.nan)
+    return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+
+
+def berechne_quant_v2_indikatoren(yf_ticker: str, kurs_live: float, heute_de: datetime) -> dict:
+    """Berechnet Daily-Quant-v2-Kennzahlen (RSI2, SMA200, Donchian-20d, TOM_26 & Cat-Stop)."""
+    tage_bis_26 = (26 - heute_de.day) if heute_de.day <= 26 else (26 + (30 - heute_de.day))
+    try:
+        df_d = yf.Ticker(yf_ticker).history(period="18mo", interval="1d", auto_adjust=True)
+        df_d = df_d[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        if df_d.empty:
+            raise ValueError("Keine Daily-Daten")
+
+        close_d = df_d["Close"]
+        high_d = df_d["High"]
+        ret_d = close_d.pct_change().fillna(0.0)
+
+        vol20 = max(0.004, float(ret_d.rolling(20).std().iloc[-1])) if len(ret_d) >= 20 else 0.015
+        cat_sl_pct = round(min(12.0, max(5.0, vol20 * 3.5 * 100.0)), 1)
+
+        sma200_d = float(close_d.rolling(200).mean().iloc[-1]) if len(close_d) >= 200 else float(close_d.iloc[-1])
+        sma50_d = float(close_d.rolling(50).mean().iloc[-1]) if len(close_d) >= 50 else float(close_d.iloc[-1])
+        rsi2_d = round(float(berechne_wilder_rsi(close_d, 2).iloc[-1]), 1)
+
+        high20_prev = float(high_d.rolling(20).max().iloc[-2]) if len(high_d) >= 21 else float(high_d.max())
+        dist_high20_pct = round(((kurs_live - high20_prev) / max(1e-9, high20_prev)) * 100.0, 2)
+
+        return {
+            "rsi2": rsi2_d,
+            "sma200_d": round(sma200_d, 2),
+            "sma50_d": round(sma50_d, 2),
+            "trend_d_ok": bool((kurs_live > sma200_d) and (sma50_d > sma200_d)),
+            "high20_prev": round(high20_prev, 2),
+            "dist_high20_pct": dist_high20_pct,
+            "tage_bis_26": tage_bis_26,
+            "cat_sl_pct": cat_sl_pct,
+        }
+    except Exception:
+        return {
+            "rsi2": 50.0,
+            "sma200_d": round(kurs_live, 2),
+            "sma50_d": round(kurs_live, 2),
+            "trend_d_ok": True,
+            "high20_prev": round(kurs_live * 1.02, 2),
+            "dist_high20_pct": -2.0,
+            "tage_bis_26": tage_bis_26,
+            "cat_sl_pct": 6.0,
+        }
+
+
 def aktuelle_us_session() -> tuple[bool, bool, str]:
     jetzt_ny = datetime.now(ZoneInfo("America/New_York"))
     wd = jetzt_ny.weekday()
@@ -441,7 +495,9 @@ def lade_terminal_daten() -> dict:
         daily_ema21 = float(tel_sym.get("daily_ema21", b_data["daily_ema21"]))
         daily_trend_ok = kurs > daily_ema21
         dyn_sl_pct = float(tel_sym.get("dyn_sl_pct", b_data["dyn_sl_pct"]))
-
+        q2_info = berechne_quant_v2_indikatoren(
+            cfg["yf_ticker"], kurs, datetime.now(ZoneInfo("Europe/Berlin"))
+        )
         poc = float(df_4h["POC"].iloc[-1]) if pd.notna(df_4h["POC"].iloc[-1]) else kurs
         val = float(df_4h["VAL"].iloc[-1]) if pd.notna(df_4h["VAL"].iloc[-1]) else kurs * 0.98
         vah = float(df_4h["VAH"].iloc[-1]) if pd.notna(df_4h["VAH"].iloc[-1]) else kurs * 1.02
@@ -628,6 +684,13 @@ def lade_terminal_daten() -> dict:
             "tp_target": round(avg_entry * 1.02, 2) if avg_entry else None,
             "min_sl": min_sl,
             "be_safe": be_safe,
+            "q2_rsi2": q2_info["rsi2"],
+            "q2_sma200_d": q2_info["sma200_d"],
+            "q2_trend_d_ok": q2_info["trend_d_ok"],
+            "q2_high20_prev": q2_info["high20_prev"],
+            "q2_dist_high20_pct": q2_info["dist_high20_pct"],
+            "q2_tage_bis_26": q2_info["tage_bis_26"],
+            "q2_cat_sl_pct": q2_info["cat_sl_pct"],
         }
 
     start_kap = float(konto.get("startkapital", 90_000.0))
@@ -1536,10 +1599,18 @@ function renderAll() {
 
   const pocDiff = ((m.kurs - m.poc) / m.poc) * 100;
   const badgeCls = m.vp_ok && m.makro_ok && m.spread_ok ? 'pill-ok' : 'pill-info';
+  const rsi2Val = m.q2_rsi2 ?? 50;
+  const dist20dVal = m.q2_dist_high20_pct ?? 0;
+  const tage26Val = m.q2_tage_bis_26 ?? 0;
+  const catSlVal = m.q2_cat_sl_pct ?? 6;
+  const rsi2Cls = rsi2Val < 20 ? 'pos' : (rsi2Val < 35 ? 'gld' : 'acc');
+  const brkCls = dist20dVal >= 0 ? 'pos' : 'mut';
   document.getElementById('panel-1').innerHTML = `
     <div class="kv"><span class="mut">STATUS</span><span class="${badgeCls}">${m.signal_status}</span></div>
     <div class="kv"><span class="mut">D1-TREND (EMA21)</span><span class="${m.daily_trend_ok ? 'pos' : 'neg'}" style="font-weight:700">${m.daily_trend_ok ? 'BULL ▲' : 'BEAR ▼'} (${fmt(m.daily_ema21)})</span></div>
     <div class="kv"><span class="mut">4H-TREND (SMA100)</span><span class="${m.kurs > m.sma100 ? 'pos' : 'neg'}" style="font-weight:700">${m.kurs > m.sma100 ? 'BULL ▲' : 'BEAR ▼'} (${fmt(m.sma100)})</span></div>
+    <div class="kv"><span class="mut">QUANT v2 (RSI2 / 20d)</span><span class="${rsi2Cls}" style="font-weight:700">RSI2 ${rsi2Val} | 20d <span class="${brkCls}">${dist20dVal >= 0 ? '+' : ''}${fmt(dist20dVal, 1)}%</span></span></div>
+    <div class="kv"><span class="mut">TOM_26 / CAT-STOP</span><span class="acc" style="font-weight:700">in ${tage26Val}d | SL -${fmt(catSlVal, 1)}%</span></div>
     <div class="mut" style="margin:3px 0 5px 0;font-size:10px;">${m.diagnose}</div>
     <div class="bar-row"><div class="bar-label"><span>Delta & Absorption</span><span class="acc" style="font-weight:700">${m.delta > 0 ? '+' : ''}${Math.round(m.delta)} | ${m.absorption_pct}%</span></div>
       <div class="bar-bg"><div class="bar-fill" style="width:${m.absorption_pct}%;background:${m.delta > 0 ? t.green : t.red}"></div></div></div>
@@ -1671,17 +1742,39 @@ function renderAll() {
 
   document.getElementById('panel-8').innerHTML = `
     <table>
-      <tr><th>Markt</th><th>Kurs</th><th>D1/POC</th><th>Pos</th><th>PnL</th></tr>
+      <tr><th>Markt</th><th>Kurs</th><th>D1/POC</th><th>Q2-Sig</th><th>Pos</th></tr>
       ${SYMBOLS.map(s => {
         const it = DATA.maerkte[s];
         const isAct = s === activeSym;
         const okAll = it.daily_trend_ok && (it.kurs > it.poc);
+        const r2 = it.q2_rsi2 ?? 50;
+        const d20 = it.q2_dist_high20_pct ?? 0;
+        const t26 = it.q2_tage_bis_26 ?? 0;
+        const sma200d = it.q2_sma200_d ?? it.kurs;
+        const trOk = it.q2_trend_d_ok ?? true;
+        let q2Label = `RSI2 ${r2}`;
+        let q2Cls = 'mut';
+        if (t26 === 0 && (s === 'BTC/USD' || s === 'ETH/USD')) {
+          q2Label = 'TOM!';
+          q2Cls = 'pos';
+        } else if (r2 < 20 && it.kurs > sma200d) {
+          q2Label = 'RSI<20!';
+          q2Cls = 'pos';
+        } else if (d20 >= 0 && trOk) {
+          q2Label = 'BRK20!';
+          q2Cls = 'pos';
+        } else if (s === 'GLD' || s === 'SLV') {
+          q2Label = `${d20 >= 0 ? '+' : ''}${fmt(d20, 1)}%`;
+          q2Cls = trOk ? 'acc' : 'mut';
+        } else if (r2 < 35) {
+          q2Cls = 'gld';
+        }
         return `<tr class="clickable" style="${isAct ? 'background:var(--accent-soft)' : ''}" onclick="selectAsset('${s}')">
           <td style="font-weight:700;color:${isAct ? 'var(--accent)' : 'var(--text)'}">${s}</td>
           <td>${fmt(it.kurs)}</td>
           <td class="${okAll ? 'pos' : 'neg'}">${okAll ? 'OK ▲' : 'WAIT'}</td>
-          <td class="acc" style="font-weight:600">${it.aktive_pos}/3</td>
-          <td class="${it.sym_pnl >= 0 ? 'pos' : 'neg'}" style="font-weight:600">${it.sym_pnl >= 0 ? '+' : ''}${fmt(it.sym_pnl)}</td>
+          <td class="${q2Cls}" style="font-weight:700">${q2Label}</td>
+          <td class="acc" style="font-weight:600">${it.aktive_pos}</td>
         </tr>`;
       }).join('')}
     </table>
