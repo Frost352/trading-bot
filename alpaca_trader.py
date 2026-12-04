@@ -29,8 +29,12 @@ JOURNAL_DATEI = "alpaca_journal.csv"
 TELEMETRIE_DATEI = "bot_telemetry.json"
 
 STARTKAPITAL = 90_000.0          # 90.000 $ aktives Bot-Budget (10.000 $ Puffer im 100k Demokonto)
-TRAILING_SL = 0.025              # 2,5 % Trailing Stop
-ZIEL_ATR_PCT = 0.015             # 1,5 % Ziel-Volatilität für High-Beta Assets
+ATR_STOP_MULTIPLIKATOR = 2.0     # Dynamischer Stop = 2,0x ATR(14)
+MIN_TRAILING_SL = 0.015          # Mindestens 1,5 % Stop-Abstand (ruhige ETFs/Gold)
+MAX_TRAILING_SL = 0.045          # Maximal 4,5 % Stop-Abstand (volatile Coins wie SOL)
+TEILGEWINN_TRIGGER = 0.020       # Ab +2,0 % Gewinn: 50 % Teilgewinn sichern + Break-Even
+TEILGEWINN_ANTEIL = 0.50         # 50 % der Position glattstellen
+ZIEL_ATR_PCT = 0.015             # 1,5 % Ziel-Volatilität für Positionsgrößen-Sizing
 MAX_OVERNIGHT_SPREAD_PCT = 0.20  # Max. erlaubter Bid/Ask-Spread in Asien/Pre/After-Hours
 
 ASSETS = {
@@ -63,6 +67,14 @@ def berechne_atr_pct(df: pd.DataFrame, n: int = 14) -> float:
     ], axis=1).max(axis=1)
     atr_serie = (tr.rolling(n).mean() / df["Close"]).fillna(ZIEL_ATR_PCT)
     return float(atr_serie.iloc[-1])
+
+
+def berechne_dynamischen_stop_pct(atr_pct: float) -> float:
+    """Berechnet den volatilitätsabhängigen Trailing-Stop zwischen 1,5 % und 4,5 %."""
+    if atr_pct <= 0:
+        return 0.025
+    roh_stop = atr_pct * ATR_STOP_MULTIPLIKATOR
+    return round(min(MAX_TRAILING_SL, max(MIN_TRAILING_SL, roh_stop)), 4)
 
 
 def ziel_gewichtung() -> dict[str, float]:
@@ -109,7 +121,7 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
         "APCA-API-SECRET-KEY": ALPACA_SECRET,
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "SwingTerminalBot245/10.0",
+        "User-Agent": "SwingTerminalBot245/11.0",
     }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -229,7 +241,6 @@ def platziere_etf_order(
         if status_info.get("status") == "filled":
             return float(status_info["filled_avg_price"]), int(float(status_info["filled_qty"])), "OK"
 
-    # Nicht sofort gefüllte Extended-Hours-Limit-Order sauber stornieren, damit nichts offen hängen bleibt
     if not us_hauptboerse:
         try:
             alpaca_request(f"{TRADING_URL}/orders/{order_id}", method="DELETE")
@@ -306,7 +317,7 @@ def sende_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "SwingTerminalBot245/10.0",
+            "User-Agent": "SwingTerminalBot245/11.0",
         },
     )
     try:
@@ -428,7 +439,7 @@ if len(dxy_raw) > 50:
         else f"{dxy_kurs:.2f} > SMA50 {dxy_sma50:.2f} (Gegenwind – Gold/Silber pausiert, Krypto & Tech aktiv)"
     )
 
-# 3. Marktdaten (inkl. Pre/After-Market), Hybrid-Signale, Footprint-Wände & ATR-Sizing berechnen
+# 3. Marktdaten (inkl. Pre/After-Market), Multi-Timeframe-Trend, ATR-Stop & Signale berechnen
 markt_daten = {}
 signale = {}
 neuester_zeitstempel = str(pd.Timestamp.now())
@@ -449,6 +460,7 @@ for symbol, asset_cfg in ASSETS.items():
     bb_low = bollinger_lower(close, 20, 1.5)
 
     atr_pct = berechne_atr_pct(daten)
+    dyn_sl_pct = berechne_dynamischen_stop_pct(atr_pct)
     size_faktor = min(1.0, max(0.45, ZIEL_ATR_PCT / atr_pct)) if atr_pct > 0 else 1.0
 
     live_kurs, quelle = hole_live_kurs(
@@ -456,6 +468,15 @@ for symbol, asset_cfg in ASSETS.items():
     )
     kerzen_zeit = str(daten.index[-1])
     neuester_zeitstempel = kerzen_zeit
+
+    # Übergeordneter Tages-Trend (Daily Close > Daily EMA 21) als Multi-Timeframe-Filter
+    daily_close = daten_1h["Close"].resample("1D").last().dropna()
+    if len(daily_close) >= 21:
+        daily_ema21 = float(ema(daily_close, 21).iloc[-1])
+        daily_trend_ok = live_kurs > daily_ema21
+    else:
+        daily_ema21 = float(ema_21.iloc[-1])
+        daily_trend_ok = True
 
     poc_val = daten["POC"].iloc[-1]
     poc_aktuell = float(poc_val) if pd.notna(poc_val) else 0.0
@@ -468,9 +489,11 @@ for symbol, asset_cfg in ASSETS.items():
     fp_info = berechne_footprint_und_waende(daten_1h, daten, live_kurs)
     naechste_wid_pct = fp_info["naechste_wid_pct"]
     wand_frei = (naechste_wid_pct > 0.45) or (rel_vol_aktuell >= 1.15)
-    vp_delta_ok = (live_kurs > poc_aktuell) and (delta_aktuell > 0) and wand_frei
+    vp_delta_ok = (live_kurs > poc_aktuell) and (delta_aktuell > 0) and wand_frei and daily_trend_ok
 
-    if live_kurs <= poc_aktuell and delta_aktuell <= 0:
+    if not daily_trend_ok:
+        vp_status = f"D1-Trend blockiert (< Daily EMA21 {daily_ema21:.2f} $)"
+    elif live_kurs <= poc_aktuell and delta_aktuell <= 0:
         vp_status = f"VP/Delta blockiert (<= POC {poc_aktuell:.2f} $ & Delta -)"
     elif live_kurs <= poc_aktuell:
         vp_status = f"VP blockiert (<= POC {poc_aktuell:.2f} $)"
@@ -479,7 +502,9 @@ for symbol, asset_cfg in ASSETS.items():
     elif not wand_frei:
         vp_status = f"Wand blockiert (Wid +{naechste_wid_pct:.2f} % voraus)"
     else:
-        vp_status = f"VP+Delta+Wand OK (> POC {poc_aktuell:.2f} $ | Wid +{naechste_wid_pct:.2f} %)"
+        vp_status = (
+            f"D1+VP+Delta OK (> POC {poc_aktuell:.2f} $ | ATR-SL {dyn_sl_pct * 100:.1f} %)"
+        )
 
     markt_daten[symbol] = {
         "kurs": live_kurs,
@@ -494,8 +519,11 @@ for symbol, asset_cfg in ASSETS.items():
         "ema9": float(ema_9.iloc[-1]),
         "ema21": float(ema_21.iloc[-1]),
         "sma100": float(sma_100.iloc[-1]),
+        "daily_ema21": round(daily_ema21, 2),
+        "daily_trend_ok": daily_trend_ok,
         "rsi": float(rsi_14.iloc[-1]),
         "atr_pct": atr_pct,
+        "dyn_sl_pct": dyn_sl_pct,
         "size_faktor": size_faktor,
         "vp_delta_ok": vp_delta_ok,
         "vp_status": vp_status,
@@ -616,22 +644,23 @@ for symbol, asset_cfg in ASSETS.items():
         for key, bucket in asset_buckets:
             pos = bucket["position"]
             sl_id = pos.get("sl_order_id")
+            sl_anteil = float(pos.get("sl_pct", markt_daten[symbol]["dyn_sl_pct"]))
             if sl_id and sl_id not in offene_orders:
                 try:
                     sl_check = alpaca_request(f"{TRADING_URL}/orders/{sl_id}")
                     if sl_check.get("status") != "filled":
-                        neue_id, neuer_stop = platziere_server_trailing_stop(symbol, int(pos["units"]), TRAILING_SL)
+                        neue_id, neuer_stop = platziere_server_trailing_stop(symbol, int(pos["units"]), sl_anteil)
                         pos["sl_order_id"] = neue_id
                         if neuer_stop > 0:
                             pos["trailing_sl"] = max(pos["trailing_sl"], round(neuer_stop, 2))
                         meldungen.append(
                             f"**[STOP-SCHUTZ ERNEUERT | {key}]**\n"
-                            f"• Serverseitiger 2,5 % Trailing Stop für {pos['units']} Stk {symbol} neu gesetzt ({pos['trailing_sl']:.2f} $)."
+                            f"• Serverseitiger {sl_anteil * 100:.1f} % ATR-Trailing-Stop für {pos['units']} Stk {symbol} neu gesetzt ({pos['trailing_sl']:.2f} $)."
                         )
                 except Exception:
                     pass
 
-# 5. Alle 21 Strategie-Töpfe verwalten & Orders ausführen (24/7 Krypto + 24/5 Alle Sessions)
+# 5. Alle 21 Strategie-Töpfe verwalten (ATR-Trailing-Stop + 50 % Teilgewinn + Break-Even)
 for key, bucket in konto["buckets"].items():
     sig = signale[key]
     symbol = sig["symbol"]
@@ -639,16 +668,69 @@ for key, bucket in konto["buckets"].items():
     handel_erlaubt = True if is_crypto else session_24_5_aktiv
     aktueller_kurs = markt_daten[symbol]["kurs"]
     zeitstempel = markt_daten[symbol]["zeit"]
+    akt_dyn_sl_pct = markt_daten[symbol]["dyn_sl_pct"]
 
     if bucket["position"] is not None:
         pos = bucket["position"]
+        entry_price = float(pos["entry_price"])
+        sl_anteil = float(pos.get("sl_pct", akt_dyn_sl_pct))
+        teilgewinn_aktiv = bool(pos.get("teilgewinn_genommen", False))
+        rendite_pct = (aktueller_kurs - entry_price) / entry_price if entry_price > 0 else 0.0
 
         # --- KRYPTO (24/7) ---
         if is_crypto:
-            stop_ausgeloest = aktueller_kurs <= pos["trailing_sl"]
+            # 1) 50-%-Teilgewinnmitnahme ab +2,0 % + Break-Even-Stop
+            if not teilgewinn_aktiv and rendite_pct >= TEILGEWINN_TRIGGER:
+                verfuegbar = hole_verfuegbare_crypto_menge(symbol)
+                gesamt_units = min(float(pos["units"]), verfuegbar) if verfuegbar > 0 else float(pos["units"])
+                verkaufs_qty = math.floor((gesamt_units * TEILGEWINN_ANTEIL) * 1_000_000) / 1_000_000
 
+                if verkaufs_qty * aktueller_kurs >= 10.0:
+                    fill_kurs, fill_qty = platziere_crypto_market_order(symbol, "sell", qty=verkaufs_qty)
+                    if fill_qty > 0:
+                        exit_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
+                        ratio = min(1.0, fill_qty / float(pos["units"]))
+                        teil_investiert = round(float(pos["investiert_usd"]) * ratio, 2)
+                        erloes = fill_qty * exit_kurs
+                        gewinn_usd = erloes - teil_investiert
+                        gewinn_pct = (gewinn_usd / teil_investiert) * 100 if teil_investiert > 0 else 0.0
+
+                        bucket["cash"] = round(bucket["cash"] + erloes, 2)
+                        bucket["trades"] += 1
+                        pos["units"] = round(max(0.0, float(pos["units"]) - fill_qty), 6)
+                        pos["investiert_usd"] = round(max(0.0, float(pos["investiert_usd"]) - teil_investiert), 2)
+                        pos["teilgewinn_genommen"] = True
+                        be_stop = round(entry_price * 1.001, 2)
+                        pos["trailing_sl"] = max(float(pos["trailing_sl"]), be_stop)
+
+                        logge_trade({
+                            "Strategie": key,
+                            "Symbol": symbol,
+                            "Einstieg_Zeit": pos["entry_time"],
+                            "Ausstieg_Zeit": zeitstempel,
+                            "Einstieg_Kurs": round(entry_price, 2),
+                            "Ausstieg_Kurs": round(exit_kurs, 2),
+                            "Anteile": round(fill_qty, 6),
+                            "Grund": "Teilgewinn +2,0 % (50 % + Break-Even)",
+                            "Gewinn_USD": round(gewinn_usd, 2),
+                            "Gewinn_Pct": round(gewinn_pct, 2),
+                            "Topf_Neu": bucket["cash"],
+                        })
+
+                        meldungen.append(
+                            f"**[TEILGEWINN +2 % | {key}]**\n"
+                            f"• 50 % verkauft ({fill_qty:.5f} {symbol.split('/')[0]}) @ **{exit_kurs:.2f} $** → **{gewinn_usd:+.2f} $ gesichert**\n"
+                            f"• Restposition läuft risikofrei weiter (Break-Even SL: **{pos['trailing_sl']:.2f} $**)"
+                        )
+
+            # 2) Vollständiger Ausstieg bei Stop-Loss oder Verkaufssignal
+            stop_ausgeloest = aktueller_kurs <= float(pos["trailing_sl"])
             if stop_ausgeloest or sig["verkauf"]:
-                grund = "2,5 % Trailing Stop" if stop_ausgeloest else f"{key} Verkaufssignal"
+                grund = (
+                    f"Break-Even / ATR-Stop ({sl_anteil * 100:.1f} %)"
+                    if stop_ausgeloest
+                    else f"{key} Verkaufssignal"
+                )
                 verfuegbar = hole_verfuegbare_crypto_menge(symbol)
                 verkaufs_qty = min(float(pos["units"]), verfuegbar) if verfuegbar > 0 else float(pos["units"])
 
@@ -658,7 +740,7 @@ for key, bucket in konto["buckets"].items():
 
                 erloes = verkaufte_anteile * exit_kurs
                 gewinn_usd = erloes - pos["investiert_usd"]
-                gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
+                gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100 if pos["investiert_usd"] > 0 else 0.0
 
                 bucket["cash"] = round(bucket["cash"] + erloes, 2)
                 bucket["position"] = None
@@ -670,7 +752,7 @@ for key, bucket in konto["buckets"].items():
                     "Symbol": symbol,
                     "Einstieg_Zeit": pos["entry_time"],
                     "Ausstieg_Zeit": zeitstempel,
-                    "Einstieg_Kurs": round(pos["entry_price"], 2),
+                    "Einstieg_Kurs": round(entry_price, 2),
                     "Ausstieg_Kurs": round(exit_kurs, 2),
                     "Anteile": round(verkaufte_anteile, 6),
                     "Grund": grund,
@@ -685,8 +767,8 @@ for key, bucket in konto["buckets"].items():
                     f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
                 )
             else:
-                neuer_sl = round(aktueller_kurs * (1 - TRAILING_SL), 2)
-                if neuer_sl > pos["trailing_sl"]:
+                neuer_sl = round(aktueller_kurs * (1 - sl_anteil), 2)
+                if neuer_sl > float(pos["trailing_sl"]):
                     pos["trailing_sl"] = neuer_sl
             continue
 
@@ -701,7 +783,7 @@ for key, bucket in konto["buckets"].items():
 
             erloes = verkaufte_anteile * exit_kurs
             gewinn_usd = erloes - pos["investiert_usd"]
-            gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
+            gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100 if pos["investiert_usd"] > 0 else 0.0
 
             bucket["cash"] = round(bucket["cash"] + erloes, 2)
             bucket["position"] = None
@@ -713,10 +795,10 @@ for key, bucket in konto["buckets"].items():
                 "Symbol": symbol,
                 "Einstieg_Zeit": pos["entry_time"],
                 "Ausstieg_Zeit": exit_zeit,
-                "Einstieg_Kurs": round(pos["entry_price"], 2),
+                "Einstieg_Kurs": round(entry_price, 2),
                 "Ausstieg_Kurs": round(exit_kurs, 2),
                 "Anteile": verkaufte_anteile,
-                "Grund": "Alpaca Server Trailing-Stop (2,5 %)",
+                "Grund": f"Alpaca ATR-Trailing-Stop ({sl_anteil * 100:.1f} %)",
                 "Gewinn_USD": round(gewinn_usd, 2),
                 "Gewinn_Pct": round(gewinn_pct, 2),
                 "Topf_Neu": bucket["cash"],
@@ -730,18 +812,91 @@ for key, bucket in konto["buckets"].items():
             continue
 
         if sl_status_info.get("stop_price"):
-            pos["trailing_sl"] = max(pos["trailing_sl"], round(float(sl_status_info["stop_price"]), 2))
+            pos["trailing_sl"] = max(float(pos["trailing_sl"]), round(float(sl_status_info["stop_price"]), 2))
 
-        # Auch außerhalb der US-Hauptbörse (Asien / Pre / After) Trailing-Stop lokal nachziehen & absichern
-        neuer_sl_lokal = round(aktueller_kurs * (1 - TRAILING_SL), 2)
-        if neuer_sl_lokal > pos["trailing_sl"]:
+        # 1) 50-%-Teilgewinnmitnahme ab +2,0 % + Break-Even-Stop für ETFs/Aktien
+        if not teilgewinn_aktiv and rendite_pct >= TEILGEWINN_TRIGGER and handel_erlaubt:
+            akt_units = int(pos["units"])
+            be_stop = round(entry_price * 1.001, 2)
+
+            if akt_units < 2:
+                # Bei nur 1 Aktie zumindest Break-Even-Stop aktivieren
+                pos["teilgewinn_genommen"] = True
+                pos["trailing_sl"] = max(float(pos["trailing_sl"]), be_stop)
+                meldungen.append(
+                    f"**[BREAK-EVEN AKTIVIERT | {key}]**\n"
+                    f"• {symbol} liegt > +2,0 % im Plus – Stop-Loss auf Break-Even (**{pos['trailing_sl']:.2f} $**) nachgezogen."
+                )
+            else:
+                verkaufs_qty = akt_units // 2
+                if sl_order_id:
+                    storno_info = storniere_server_stop(sl_order_id)
+                    if storno_info.get("status") == "filled":
+                        continue
+
+                fill_kurs, fill_qty, order_msg = platziere_etf_order(
+                    symbol,
+                    "sell",
+                    anzahl=verkaufs_qty,
+                    us_hauptboerse=us_hauptboerse,
+                    fallback_kurs=aktueller_kurs,
+                )
+                if fill_qty > 0:
+                    exit_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
+                    ratio = fill_qty / akt_units
+                    teil_investiert = round(float(pos["investiert_usd"]) * ratio, 2)
+                    erloes = fill_qty * exit_kurs
+                    gewinn_usd = erloes - teil_investiert
+                    gewinn_pct = (gewinn_usd / teil_investiert) * 100 if teil_investiert > 0 else 0.0
+
+                    neue_units = akt_units - fill_qty
+                    bucket["cash"] = round(bucket["cash"] + erloes, 2)
+                    bucket["trades"] += 1
+                    pos["units"] = neue_units
+                    pos["investiert_usd"] = round(max(0.0, float(pos["investiert_usd"]) - teil_investiert), 2)
+                    pos["teilgewinn_genommen"] = True
+                    pos["trailing_sl"] = max(float(pos["trailing_sl"]), be_stop)
+
+                    neue_sl_id, server_sl = platziere_server_trailing_stop(symbol, neue_units, sl_anteil)
+                    pos["sl_order_id"] = neue_sl_id
+                    if server_sl > 0:
+                        pos["trailing_sl"] = max(float(pos["trailing_sl"]), round(server_sl, 2))
+
+                    logge_trade({
+                        "Strategie": key,
+                        "Symbol": symbol,
+                        "Einstieg_Zeit": pos["entry_time"],
+                        "Ausstieg_Zeit": zeitstempel,
+                        "Einstieg_Kurs": round(entry_price, 2),
+                        "Ausstieg_Kurs": round(exit_kurs, 2),
+                        "Anteile": fill_qty,
+                        "Grund": "Teilgewinn +2,0 % (50 % + Break-Even)",
+                        "Gewinn_USD": round(gewinn_usd, 2),
+                        "Gewinn_Pct": round(gewinn_pct, 2),
+                        "Topf_Neu": bucket["cash"],
+                    })
+
+                    meldungen.append(
+                        f"**[TEILGEWINN +2 % | {key}]**\n"
+                        f"• {fill_qty} Stk {symbol} verkauft @ **{exit_kurs:.2f} $** → **{gewinn_usd:+.2f} $ gesichert**\n"
+                        f"• Rest ({neue_units} Stk) läuft risikofrei weiter (Break-Even SL: **{pos['trailing_sl']:.2f} $**)"
+                    )
+                else:
+                    # Falls Extended-Hours-Limit nicht sofort griff: Server-Stop für volle Stückzahl wiederherstellen
+                    neue_sl_id, _ = platziere_server_trailing_stop(symbol, akt_units, sl_anteil)
+                    pos["sl_order_id"] = neue_sl_id
+                    print(f"Hinweis [{key}]: Teilgewinn-Order pausiert ({order_msg}).")
+
+        # 2) Trailing-Stop lokal nachziehen & 24/5-Ausstieg prüfen
+        neuer_sl_lokal = round(aktueller_kurs * (1 - sl_anteil), 2)
+        if neuer_sl_lokal > float(pos["trailing_sl"]):
             pos["trailing_sl"] = neuer_sl_lokal
 
-        overnight_stop_hit = (not us_hauptboerse) and (aktueller_kurs <= pos["trailing_sl"])
+        overnight_stop_hit = (not us_hauptboerse) and (aktueller_kurs <= float(pos["trailing_sl"]))
 
         if (sig["verkauf"] or overnight_stop_hit) and handel_erlaubt:
-            if sl_order_id:
-                storno_info = storniere_server_stop(sl_order_id)
+            if pos.get("sl_order_id"):
+                storno_info = storniere_server_stop(pos["sl_order_id"])
                 if storno_info.get("status") == "filled":
                     continue
 
@@ -753,20 +908,22 @@ for key, bucket in konto["buckets"].items():
                 fallback_kurs=aktueller_kurs,
             )
             if fill_qty <= 0:
+                neue_sl_id, _ = platziere_server_trailing_stop(symbol, int(pos["units"]), sl_anteil)
+                pos["sl_order_id"] = neue_sl_id
                 print(f"Hinweis [{key}]: Verkauf pausiert ({order_msg}).")
                 continue
 
             exit_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
             verkaufte_anteile = fill_qty
             verkaufs_grund = (
-                f"24/5 Trailing-Stop ({session_name})"
+                f"24/5 ATR-Stop ({sl_anteil * 100:.1f} % | {session_name})"
                 if overnight_stop_hit
                 else f"{key} Verkaufssignal ({session_name})"
             )
 
             erloes = verkaufte_anteile * exit_kurs
             gewinn_usd = erloes - pos["investiert_usd"]
-            gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100
+            gewinn_pct = (gewinn_usd / pos["investiert_usd"]) * 100 if pos["investiert_usd"] > 0 else 0.0
 
             bucket["cash"] = round(bucket["cash"] + erloes, 2)
             bucket["position"] = None
@@ -778,7 +935,7 @@ for key, bucket in konto["buckets"].items():
                 "Symbol": symbol,
                 "Einstieg_Zeit": pos["entry_time"],
                 "Ausstieg_Zeit": zeitstempel,
-                "Einstieg_Kurs": round(pos["entry_price"], 2),
+                "Einstieg_Kurs": round(entry_price, 2),
                 "Ausstieg_Kurs": round(exit_kurs, 2),
                 "Anteile": verkaufte_anteile,
                 "Grund": verkaufs_grund,
@@ -793,7 +950,7 @@ for key, bucket in konto["buckets"].items():
                 f"• Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)** | Topf neu: **{bucket['cash']:.2f} $**"
             )
 
-    # --- KAUFSIGNAL (24/7 Krypto + 24/5 Alle Sessions für Aktien & Gold/Silber) ---
+    # --- KAUFSIGNAL (24/7 Krypto + 24/5 Alle Sessions mit D1-Trend & ATR-Stop) ---
     elif sig["kauf"] and bucket["cash"] >= 10.0:
         if not handel_erlaubt:
             print(f"Hinweis [{key}]: Kaufsignal aktiv, warte auf Session-Start ({session_name}).")
@@ -811,7 +968,7 @@ for key, bucket in konto["buckets"].items():
             fill_kurs, fill_qty = platziere_crypto_market_order(symbol, "buy", betrag_usd=investiert)
             entry_kurs = fill_kurs if fill_kurs > 0 else aktueller_kurs
             gekaufte_anteile = fill_qty if fill_qty > 0 else (investiert / entry_kurs)
-            sl_kurs = round(entry_kurs * (1 - TRAILING_SL), 2)
+            sl_kurs = round(entry_kurs * (1 - akt_dyn_sl_pct), 2)
 
             bucket["cash"] = round(bucket["cash"] - investiert, 2)
             bucket["position"] = {
@@ -820,12 +977,14 @@ for key, bucket in konto["buckets"].items():
                 "units": round(gekaufte_anteile, 6),
                 "investiert_usd": investiert,
                 "trailing_sl": sl_kurs,
+                "sl_pct": akt_dyn_sl_pct,
+                "teilgewinn_genommen": False,
             }
 
             meldungen.append(
                 f"**[24/7 TURBO KAUF {symbol} | {key}]**\n"
-                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +) | **{gekaufte_anteile:.5f} {coin_einheit}** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %)\n"
-                f"• 2,5 % Trailing Stop aktiv bei: **{sl_kurs:.2f} $**"
+                f"• Fill-Kurs: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & D1-Trend +) | **{gekaufte_anteile:.5f} {coin_einheit}** (Einsatz: {investiert:.2f} $)\n"
+                f"• Dynamischer ATR-Stop ({akt_dyn_sl_pct * 100:.1f} %): **{sl_kurs:.2f} $** | Teilgewinn-Ziel (+2 %): **{entry_kurs * 1.02:.2f} $**"
             )
         else:
             if ziel_budget < aktueller_kurs:
@@ -849,8 +1008,8 @@ for key, bucket in konto["buckets"].items():
             gekaufte_anteile = fill_qty
             investiert = round(gekaufte_anteile * entry_kurs, 2)
 
-            sl_order_id, server_sl_preis = platziere_server_trailing_stop(symbol, gekaufte_anteile, TRAILING_SL)
-            sl_kurs = round(server_sl_preis if server_sl_preis > 0 else entry_kurs * (1 - TRAILING_SL), 2)
+            sl_order_id, server_sl_preis = platziere_server_trailing_stop(symbol, gekaufte_anteile, akt_dyn_sl_pct)
+            sl_kurs = round(server_sl_preis if server_sl_preis > 0 else entry_kurs * (1 - akt_dyn_sl_pct), 2)
 
             bucket["cash"] = round(bucket["cash"] - investiert, 2)
             bucket["position"] = {
@@ -859,17 +1018,19 @@ for key, bucket in konto["buckets"].items():
                 "units": gekaufte_anteile,
                 "investiert_usd": investiert,
                 "trailing_sl": sl_kurs,
+                "sl_pct": akt_dyn_sl_pct,
                 "sl_order_id": sl_order_id,
+                "teilgewinn_genommen": False,
             }
 
             order_art = "Market" if us_hauptboerse else "24/5 Extended-Limit"
             meldungen.append(
                 f"**[24/5 KAUF {symbol} | {key}]**\n"
-                f"• Session: **{session_name}** ({order_art}) | Fill: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & Delta +)\n"
-                f"• Menge: **{gekaufte_anteile} Stk** (Einsatz: {investiert:.2f} $ | ATR-Size: {size_faktor * 100:.0f} %) | Trailing Stop: **{sl_kurs:.2f} $**"
+                f"• Session: **{session_name}** ({order_art}) | Fill: **{entry_kurs:.2f} $** (> POC {poc_info:.2f} $ & D1-Trend +)\n"
+                f"• Menge: **{gekaufte_anteile} Stk** ({investiert:.2f} $) | ATR-Stop ({akt_dyn_sl_pct * 100:.1f} %): **{sl_kurs:.2f} $** | +2 %-Ziel: **{entry_kurs * 1.02:.2f} $**"
             )
 
-# 6. Sofort-Zinseszins nach jedem geschlossenen Trade
+# 6. Sofort-Zinseszins nach jedem vollständig geschlossenen Trade
 if trade_geschlossen:
     gewichte = ziel_gewichtung()
     freie_keys = [k for k, b in konto["buckets"].items() if b["position"] is None]
@@ -912,12 +1073,12 @@ if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
         )
         poc_tag = "> POC" if info["kurs"] > info["poc"] else "<= POC"
         asset_zeilen.append(
-            f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $) | Töpfe: **{sym_wert:.2f} $**"
+            f"• **{sym}:** {info['kurs']:.2f} $ ({poc_tag} {info['poc']:.2f} $ | ATR-SL {info['dyn_sl_pct'] * 100:.1f} %) | Töpfe: **{sym_wert:.2f} $**"
         )
 
     meldungen.append(
         f"**[TAGESREPORT {heute_de_str} | 22:05 MEZ]**\n"
-        f"• Bot-Portfolio (90k 24/5 Turbo): **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**)\n"
+        f"• Bot-Portfolio (90k 24/5 Pro): **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**)\n"
         f"• Aktive Positionen: **{offene_pos_anzahl} / 21** | Abgeschlossene Trades: **{gesamt_trades}**\n"
         f"• Makro-Filter: {dxy_info}\n"
         + "\n".join(asset_zeilen)
@@ -951,14 +1112,14 @@ markt_text = (
     else f"{session_name} | Krypto 24/7 AKTIV"
 )
 kurse_text = " | ".join(
-    f"{sym}: {info['kurs']:.2f} $ (POC {info['poc']:.2f} $)"
+    f"{sym}: {info['kurs']:.2f} $ (SL {info['dyn_sl_pct'] * 100:.1f}%)"
     for sym, info in markt_daten.items()
 )
 
-print(f"\n=== 24/7 + 24/5 Multi-Session Trader (90k | 7 Märkte | 21 Töpfe) | Stand: {neuester_zeitstempel} ===")
+print(f"\n=== 24/7 + 24/5 Pro-Trader (ATR-Stop + 50% Teilgewinn + D1-Filter) | Stand: {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto:       Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $")
 print(f"Aktive Session:         {markt_text}")
-print(f"Live-Kurse & VP-POC:    {kurse_text}")
+print(f"Live-Kurse & ATR-SL:    {kurse_text}")
 print(f"US-Dollar-Filter (DXY): {dxy_info}\n")
 
 for key, bucket in konto["buckets"].items():
@@ -971,8 +1132,9 @@ for key, bucket in konto["buckets"].items():
         wert = positions_wert + bucket["cash"]
         pnl = positions_wert - pos["investiert_usd"]
         einheit = sig["symbol"].split("/")[0] if sig["is_crypto"] else "Stk"
+        be_tag = " | BE-SAFE" if pos.get("teilgewinn_genommen") else ""
         status = (
-            f"INVESTIERT ({pos['units']} {einheit} | SL: {pos['trailing_sl']:.2f} $ "
+            f"INVESTIERT ({pos['units']} {einheit} | SL: {pos['trailing_sl']:.2f} ${be_tag} "
             f"| Rest: {bucket['cash']:.2f} $ | {pnl:+.2f} $)"
         )
     else:
