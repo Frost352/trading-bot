@@ -344,18 +344,19 @@ def neues_portfolio(bestehende_buckets: dict | None = None) -> dict:
     freie_gewichte_summe = sum(gewichte[k] for k in freie_keys) or 1.0
 
     for key in gewichte:
+        alte_trades = bestehende_buckets.get(key, {}).get("trades", 0) if bestehende_buckets else 0
         if key in offene_positionen:
             buckets[key] = {
                 "cash": 0.0,
                 "position": offene_positionen[key],
-                "trades": bestehende_buckets[key].get("trades", 0) if bestehende_buckets else 0,
+                "trades": alte_trades,
             }
         else:
             anteil_norm = gewichte[key] / freie_gewichte_summe
             buckets[key] = {
                 "cash": round(freies_start_cash * anteil_norm, 2),
                 "position": None,
-                "trades": bestehende_buckets[key].get("trades", 0) if bestehende_buckets else 0,
+                "trades": alte_trades,
             }
 
     return {
@@ -1099,7 +1100,7 @@ with open(TELEMETRIE_DATEI, "w", encoding="utf-8") as f:
         "dxy_info": dxy_info,
         "maerkte": markt_daten,
         "signale": signale,
-    }, f, indent=2)
+    }, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
 
 # 8. Terminal-Ausgabe & Discord
 markt_text = (
