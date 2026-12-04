@@ -189,6 +189,41 @@ def hole_live_kurse_und_spreads(us_hauptboerse: bool) -> tuple[dict[str, float],
     return kurse, spreads
 
 
+def hole_alpaca_live_positionen(telemetrie: dict) -> tuple[list[dict], str]:
+    """Lädt alle offenen Positionen live von Alpaca (inkl. manueller Trades), mit Fallback auf Cloud-Telemetrie."""
+    if ALPACA_KEY and ALPACA_SECRET:
+        try:
+            req = urllib.request.Request(
+                "https://paper-api.alpaca.markets/v2/positions",
+                headers={
+                    "APCA-API-KEY-ID": ALPACA_KEY,
+                    "APCA-API-SECRET-KEY": ALPACA_SECRET,
+                    "Accept": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=4) as r:
+                raw = json.loads(r.read().decode("utf-8"))
+            positionen = [
+                {
+                    "symbol": p.get("symbol", ""),
+                    "side": p.get("side", "long"),
+                    "qty": float(p.get("qty", 0.0)),
+                    "avg_entry": round(float(p.get("avg_entry_price", 0.0)), 2),
+                    "current_price": round(float(p.get("current_price", 0.0)), 2),
+                    "market_value": round(float(p.get("market_value", 0.0)), 2),
+                    "unrealized_pl": round(float(p.get("unrealized_pl", 0.0)), 2),
+                    "unrealized_plpc": round(float(p.get("unrealized_plpc", 0.0)) * 100.0, 2),
+                }
+                for p in (raw if isinstance(raw, list) else [])
+            ]
+            return positionen, "Alpaca Live"
+        except Exception:
+            pass
+
+    fallback = telemetrie.get("broker_positionen", [])
+    return fallback, "Cloud-Telemetrie"
+
+
 def _konvertiere_zu_berlin_naiv(index: pd.DatetimeIndex, is_crypto: bool) -> pd.DatetimeIndex:
     if index.tz is None:
         src_tz = "UTC" if is_crypto else "America/New_York"
@@ -341,6 +376,8 @@ def lade_terminal_daten() -> dict:
         except Exception:
             pass
 
+    broker_positionen, broker_pos_quelle = hole_alpaca_live_positionen(telemetrie)
+
     journal_rows = []
     if os.path.exists(JOURNAL_DATEI):
         try:
@@ -416,7 +453,6 @@ def lade_terminal_daten() -> dict:
         wand_frei = (fp["naechste_wid_pct"] > 0.45) or (rel_vol >= 1.15)
         vp_ok = (kurs > poc) and (delta > 0) and wand_frei and daily_trend_ok
 
-        # Trade-Marker (BUY, SELL, TP) für diesen Markt sammeln
         marker_events = []
         for row in journal_rows:
             if str(row.get("Symbol", "")) != sym:
@@ -625,6 +661,8 @@ def lade_terminal_daten() -> dict:
         "gesamt_pnl": round(gesamt_pnl, 2),
         "gesamt_pct": round(gesamt_pct, 2),
         "aktive_pos_gesamt": aktive_pos_gesamt,
+        "broker_positionen": broker_positionen,
+        "broker_pos_quelle": broker_pos_quelle,
         "gesamt_trades": gesamt_trades,
         "win_rate": win_rate,
         "auslastung_pct": round(((gesamt_wert - gesamt_cash) / gesamt_wert) * 100, 1) if gesamt_wert > 0 else 0.0,
@@ -819,7 +857,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .live-btn.paused { background: var(--red-soft); color: var(--red); border-color: var(--red); }
   .clocks { color: var(--muted); font-size: 10px; }
 
-  /* Session Timeline */
   .session-bar {
     display: flex;
     align-items: center;
@@ -1198,6 +1235,10 @@ function fmt(n, d=2) {
   return Number(n).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
 }
 
+function fmtQty(q) {
+  return Number(q).toFixed(5).replace(/\.?0+$/, '');
+}
+
 function updateSessionTimeline() {
   const now = new Date();
   const deStr = now.toLocaleTimeString('en-GB', {timeZone: 'Europe/Berlin', hour12: false});
@@ -1257,11 +1298,12 @@ updateClocksAndStream();
 function renderKpis() {
   const pnlCls = DATA.gesamt_pnl >= 0 ? 'pos' : 'neg';
   const sign = DATA.gesamt_pnl >= 0 ? '+' : '';
+  const brokerCnt = (DATA.broker_positionen || []).length;
   document.getElementById('kpi-strip').innerHTML = `
     <div class="kpi-card"><span class="kpi-lbl">90K Portfolio</span><span class="kpi-val">${fmt(DATA.gesamt_wert)} $</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Gesamt PnL</span><span class="kpi-val ${pnlCls}">${sign}${fmt(DATA.gesamt_pnl)} $ (${sign}${fmt(DATA.gesamt_pct)}%)</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Freies Cash</span><span class="kpi-val acc">${fmt(DATA.gesamt_cash)} $</span></div>
-    <div class="kpi-card"><span class="kpi-lbl">Aktive Töpfe</span><span class="kpi-val gld">${DATA.aktive_pos_gesamt} / 21</span></div>
+    <div class="kpi-card"><span class="kpi-lbl">Töpfe / Broker</span><span class="kpi-val gld">${DATA.aktive_pos_gesamt}/21 • Live: ${brokerCnt}</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Trefferquote</span><span class="kpi-val pos">${DATA.win_rate} %</span></div>
   `;
 }
@@ -1386,7 +1428,6 @@ function renderChart(m) {
     const bw = Math.max(2.5, stepX * 0.64);
     ctx.fillRect(x - bw / 2, Math.min(yO, yC), bw, Math.max(2, Math.abs(yC - yO)));
 
-    // BUY / SELL / TP Marker direkt an der Kerze zeichnen
     if (c.markers && c.markers.length > 0) {
       c.markers.forEach((mk, mIdx) => {
         const isBuy = mk.typ === 'BUY';
@@ -1530,11 +1571,36 @@ function renderAll() {
     return `<tr><td>${b.name}</td><td class="mut">CASH</td><td>${fmt(b.cash)} $</td><td class="mut">0,00 $</td></tr>`;
   }).join('');
 
+  const brokerPos = DATA.broker_positionen || [];
+  let brokerHtml = '';
+  if (brokerPos.length === 0) {
+    brokerHtml = `<div class="mut" style="font-size:9.5px;padding:3px 0;">Keine offenen Positionen im Alpaca-Konto.</div>`;
+  } else {
+    brokerHtml = `<table>
+      <tr><th>Symbol</th><th>Menge</th><th>Einst.</th><th>G/V offen</th></tr>
+      ${brokerPos.map(p => {
+        const plCls = p.unrealized_pl >= 0 ? 'pos' : 'neg';
+        const plSign = p.unrealized_pl >= 0 ? '+' : '';
+        return `<tr>
+          <td style="font-weight:700;color:var(--text)">${p.symbol}</td>
+          <td>${fmtQty(p.qty)}</td>
+          <td class="mut">${fmt(p.avg_entry)}</td>
+          <td class="${plCls}" style="font-weight:700">${plSign}${fmt(p.unrealized_pl)} $ (${plSign}${fmt(p.unrealized_plpc, 1)}%)</td>
+        </tr>`;
+      }).join('')}
+    </table>`;
+  }
+
   document.getElementById('panel-4').innerHTML = `
     <div class="kv"><span class="mut">MODUS</span><span class="pill-ok">ATR +50% TP +BE</span></div>
     <div class="kv"><span class="mut">FREIES CASH</span><span class="acc" style="font-weight:700">${fmt(DATA.gesamt_cash)} $</span></div>
-    <div style="margin:4px 0 3px 0;color:var(--accent);font-weight:700;font-size:9.5px;">TÖPFE (${m.symbol}):</div>
+    <div style="margin:4px 0 3px 0;color:var(--accent);font-weight:700;font-size:9.5px;">BOT-TÖPFE (${m.symbol}):</div>
     <table><tr><th>Strategie</th><th>Status</th><th>SL / Cash</th><th>PnL</th></tr>${bucketRows}</table>
+    <div style="margin:8px 0 3px 0;display:flex;justify-content:space-between;align-items:center;">
+      <span style="color:var(--gold);font-weight:700;font-size:9.5px;">ALPACA LIVE-POSITIONEN (${brokerPos.length})</span>
+      <span class="mut" style="font-size:8.5px;">${DATA.broker_pos_quelle || 'Live'}</span>
+    </div>
+    ${brokerHtml}
   `;
 
   document.getElementById('p5-count').textContent = `${m.waende.length} ZONEN`;
@@ -1742,7 +1808,7 @@ class LiveTerminalHandler(BaseHTTPRequestHandler):
 
 def starte_live_server():
     url = f"http://{HOST}:{PORT}"
-    print(f"QUANT DESK PRO Live-Server startet auf {url} (12 Panels + Session-Timeline + Trade-Marker)...")
+    print(f"QUANT DESK PRO Live-Server startet auf {url} (12 Panels + Session-Timeline + Alpaca Live-Positionen)...")
     server = ThreadingHTTPServer((HOST, PORT), LiveTerminalHandler)
     threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:

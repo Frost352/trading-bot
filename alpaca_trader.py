@@ -410,11 +410,19 @@ broker_positionen = {
     p["symbol"]: float(p.get("qty", 0.0))
     for p in (broker_positionen_raw if isinstance(broker_positionen_raw, list) else [])
 }
-offene_orders_raw = alpaca_request(f"{TRADING_URL}/orders?status=open")
-offene_orders = {
-    o["id"]: o
-    for o in (offene_orders_raw if isinstance(offene_orders_raw, list) else [])
-}
+broker_positionen_details = [
+    {
+        "symbol": p.get("symbol", ""),
+        "side": p.get("side", "long"),
+        "qty": float(p.get("qty", 0.0)),
+        "avg_entry": float(p.get("avg_entry_price", 0.0)),
+        "current_price": float(p.get("current_price", 0.0)),
+        "market_value": float(p.get("market_value", 0.0)),
+        "unrealized_pl": float(p.get("unrealized_pl", 0.0)),
+        "unrealized_plpc": float(p.get("unrealized_plpc", 0.0)) * 100.0,
+    }
+    for p in (broker_positionen_raw if isinstance(broker_positionen_raw, list) else [])
+]
 
 # 2. Makro-Daten: US-Dollar-Index (DXY < 50-Tage-SMA) für Edelmetalle (GLD & SLV)
 dxy_raw = yf.Ticker("DX-Y.NYB").history(period="120d", interval="1d")["Close"].dropna()
@@ -1091,6 +1099,7 @@ with open(TELEMETRIE_DATEI, "w", encoding="utf-8") as f:
         "session_name": session_name,
         "broker_equity": broker_equity,
         "broker_cash": broker_cash,
+        "broker_positionen": broker_positionen_details,  # <-- HIER EINFÜGEN
         "portfolio_wert": round(gesamt_wert, 2),
         "portfolio_pnl": round(gesamt_pnl, 2),
         "portfolio_pct": round(gesamt_pct, 2),
@@ -1101,7 +1110,6 @@ with open(TELEMETRIE_DATEI, "w", encoding="utf-8") as f:
         "maerkte": markt_daten,
         "signale": signale,
     }, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
-
 # 8. Terminal-Ausgabe & Discord
 markt_text = (
     f"{session_name} | Krypto 24/7 + Aktien/Gold/Silber 24/5 AKTIV"
