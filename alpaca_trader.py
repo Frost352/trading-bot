@@ -390,7 +390,65 @@ def berechne_tages_signale(df_daily: pd.DataFrame, strat_typ: str, dom_heute: in
         return entry_ok, exit_ok, vol20, cat_stop_pct
 
     return False, False, vol20, cat_stop_pct
+def beschreibe_signal_diagnose(
+    df_daily: pd.DataFrame,
+    strat_typ: str,
+    dom_heute: int,
+    entry_ok: bool,
+    exit_ok: bool,
+    neuer_handelstag: bool,
+    handel_erlaubt: bool,
+) -> str:
+    """Gibt für jeden Quant-v2-Baustein eine kompakte Begründung aus, warum ein Einstieg greift oder wartet."""
+    close = df_daily["Close"]
+    high = df_daily["High"]
+    kurs = float(close.iloc[-1])
 
+    if not handel_erlaubt:
+        return "Session geschlossen"
+
+    if strat_typ == "TOM_26":
+        if entry_ok and neuer_handelstag:
+            return "TOM_26 Einstieg aktiv (26.)"
+        if dom_heute == 26 and not neuer_handelstag:
+            return "TOM_26 heute bereits geprüft"
+        return f"Warte auf 26. (heute Tag {dom_heute})"
+
+    if strat_typ == "RSI2_MR":
+        sma200 = float(close.rolling(200).mean().iloc[-1]) if len(close) >= 200 else kurs
+        rsi2 = float(berechne_wilder_rsi(close, 2).iloc[-1])
+        ret = close.pct_change().fillna(0.0)
+        vol20 = max(0.004, float(ret.rolling(20).std().iloc[-1])) if len(ret) >= 20 else 0.015
+        vol_med60 = float(ret.rolling(20).std().rolling(60).median().iloc[-1]) if len(ret) >= 80 else vol20
+        vola_ok = vol20 <= (vol_med60 * 2.4)
+
+        if entry_ok and neuer_handelstag:
+            return f"RSI2_MR Einstieg aktiv (RSI2 {rsi2:.1f} < 20)"
+        if kurs <= sma200:
+            return f"Unter SMA200 ({kurs:.2f} <= {sma200:.2f})"
+        if not vola_ok:
+            return f"Vola-Schutz aktiv (Vol20 {vol20*100:.2f}%)"
+        if rsi2 >= 20.0:
+            return f"RSI(2) {rsi2:.1f} noch >= 20.0"
+        return "RSI2_MR bereits heute geprüft"
+
+    if strat_typ == "TREND_DONCHIAN":
+        sma200 = float(close.rolling(200).mean().iloc[-1]) if len(close) >= 200 else kurs
+        sma50 = float(close.rolling(50).mean().iloc[-1]) if len(close) >= 50 else kurs
+        high20_prev = float(high.rolling(20).max().iloc[-2]) if len(high) >= 21 else float(high.max())
+        abstand_pct = ((kurs / max(1e-9, high20_prev)) - 1.0) * 100.0
+
+        if entry_ok and neuer_handelstag:
+            return f"Donchian-20d Ausbruch aktiv (+{abstand_pct:.2f}%)"
+        if kurs <= sma200:
+            return f"Unter SMA200 ({kurs:.2f} <= {sma200:.2f})"
+        if sma50 <= sma200:
+            return f"SMA50 <= SMA200 ({sma50:.2f} <= {sma200:.2f})"
+        if kurs <= high20_prev:
+            return f"20d-High {high20_prev:.2f} ({abstand_pct:+.2f}%)"
+        return "Donchian bereits heute geprüft"
+
+    return "Kein Signal"
 
 # 1. Alpaca-Account & Session laden
 broker_account = alpaca_request(f"{TRADING_URL}/account")
@@ -700,7 +758,7 @@ gesamt_trades = 0
 
 for key, bucket in konto["buckets"].items():
     sym = key.split(" | ")[0]
-    kurs = markt_daten[sym]["kurs"]
+    kurs = float(markt_daten[sym]["kurs"])
     gesamt_trades += int(bucket.get("trades", 0))
     cash_b = float(bucket.get("cash", 0.0))
     gesamt_cash += cash_b
@@ -710,8 +768,9 @@ for key, bucket in konto["buckets"].items():
     else:
         gesamt_wert += cash_b
 
-gesamt_pnl = gesamt_wert - konto["startkapital"]
-gesamt_pct = (gesamt_pnl / konto["startkapital"]) * 100.0
+start_kap = float(konto.get("startkapital", STARTKAPITAL))
+gesamt_pnl = gesamt_wert - start_kap
+gesamt_pct = (gesamt_pnl / start_kap) * 100.0 if start_kap > 0 else 0.0
 
 abend_zeitfenster = (jetzt_de.hour == 22 and jetzt_de.minute >= 5) or (jetzt_de.hour == 23)
 if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
@@ -762,8 +821,14 @@ print(f"Session:          {session_name} | DD-Faktor: {dd_faktor:.1f}x (DD: {cur
 print(f"Makro (DXY):      {dxy_info}\n")
 
 for key, bucket in konto["buckets"].items():
-    sym = key.split(" | ")[0]
-    kurs = markt_daten[sym]["kurs"]
+    sym, strat_typ = key.split(" | ")
+    kurs = float(markt_daten[sym]["kurs"])
+    cfg = ASSETS[sym]
+    handel_erlaubt = True if cfg["is_crypto"] else session_24_5_aktiv
+    entry_ok, exit_ok, _, _ = berechne_tages_signale(daily_dfs[sym], strat_typ, dom_heute)
+    diag = beschreibe_signal_diagnose(
+        daily_dfs[sym], strat_typ, dom_heute, entry_ok, exit_ok, neuer_handelstag, handel_erlaubt
+    )
     if bucket.get("position") is not None:
         pos = bucket["position"]
         wert = float(pos["units"]) * kurs + float(bucket.get("cash", 0.0))
@@ -771,7 +836,7 @@ for key, bucket in konto["buckets"].items():
         status = f"INVESTIERT ({pos['units']} | Cat-SL: {pos['cat_stop']:.2f} $ | {pnl:+.2f} $)"
     else:
         wert = float(bucket.get("cash", 0.0))
-        status = "CASH (Bereit)"
+        status = f"CASH ({diag})"
     print(f"• {key:<26} | Wert: {wert:9,.2f} $ | Trades: {bucket.get('trades', 0)} | {status}")
 
 print("-" * 105)
