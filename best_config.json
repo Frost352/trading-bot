@@ -1,0 +1,57 @@
+{
+  "erstellt": "2026-12-08",
+  "urteil": "GO FUER PAPER-TRADING (live erst nach 3+ Monaten Paper-Bestaetigung)",
+  "params": {
+    "rsi_entry": 15.0,
+    "rsi_exit": 70.0,
+    "sma_exit": 5,
+    "hold_rsi": 8,
+    "donch_in": 20,
+    "donch_out": 10,
+    "hold_trend": 120,
+    "hold_tom": 9,
+    "hold_tsmom": 63,
+    "stop_vol_mult": 3.0,
+    "stop_min": 0.05,
+    "stop_max": 0.12,
+    "target_vol": 0.006,
+    "max_pos": 0.2,
+    "max_open": 8,
+    "dd_brake": 0.1,
+    "vol_scaling": false,
+    "mkt_vol_target": 0.15
+  },
+  "uebernommene_module": [
+    "+ Cash-Rendite 3.0 % (SGOV/BIL)"
+  ],
+  "universum": "UNIVERSE_ETF",
+  "annahmen": {
+    "fill": "naechster Open",
+    "margin_rate": 0.065,
+    "cash_yield_simuliert": 0.03
+  },
+  "oos_kennzahlen": {
+    "cagr": 0.12983295684649754,
+    "dd": -0.13511977504905115,
+    "sharpe": 1.0013541238259667,
+    "calmar": 0.9608730979559846
+  },
+  "bootstrap": {
+    "cagr_5_50_95": [
+      0.05103604781928863,
+      0.13085557454411378,
+      0.22519105344425247
+    ],
+    "dd_5_50_95": [
+      -0.3032267665354182,
+      -0.17735405245894742,
+      -0.12097239858800772
+    ],
+    "sharpe_5_50_95": [
+      0.4375387237809702,
+      0.999710792662126,
+      1.58848639634481
+    ]
+  },
+  "hinweis": "Nur Paper-Trading. Parameter stammen aus Walk-Forward (haeufigster Fold-Wert)."
+}

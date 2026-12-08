@@ -1,0 +1,41 @@
+{
+  "erstellt": "2026-12-08",
+  "params": {
+    "rsi_entry": 15.0,
+    "rsi_exit": 70.0,
+    "sma_exit": 5,
+    "hold_rsi": 8,
+    "donch_in": 20,
+    "donch_out": 10,
+    "hold_trend": 120,
+    "hold_tom": 9,
+    "hold_tsmom": 63,
+    "stop_vol_mult": 3.5,
+    "stop_min": 0.05,
+    "stop_max": 0.12,
+    "target_vol": 0.006,
+    "max_pos": 0.2,
+    "max_open": 8,
+    "dd_brake": 0.1,
+    "vol_scaling": false,
+    "mkt_vol_target": 0.15,
+    "er_balance": 0.35,
+    "er_impulse": 0.25,
+    "overext_k": 3.0,
+    "pause_ratio": 2.0
+  },
+  "universum": "UNIVERSE_ETF ohne TSMOM_SHORT",
+  "cash_yield_annahme": 0.03,
+  "entfernen_test": {
+    "ohne TOM auf Krypto": "EGAL (Komplexitaet sparen?)",
+    "ohne Krypto komplett": "BEHALTEN (Baustein hilft)",
+    "ohne Metalle (GLD/SLV)": "EGAL (Komplexitaet sparen?)",
+    "ohne RSI2-Dips": "BEHALTEN (Baustein hilft)",
+    "ohne Trendfolge": "BEHALTEN (Baustein hilft)"
+  },
+  "abnahme": {
+    "max_dd_backtest": -0.14321638910546142,
+    "abschaltgrenze": -0.21482458365819213,
+    "trades_pro_woche": 2.6027546597888804
+  }
+}

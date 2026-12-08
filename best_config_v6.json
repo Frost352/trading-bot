@@ -1,0 +1,58 @@
+{
+  "erstellt": "2026-12-08",
+  "params": {
+    "rsi_entry": 15.0,
+    "rsi_exit": 70.0,
+    "sma_exit": 5,
+    "hold_rsi": 8,
+    "donch_in": 20,
+    "donch_out": 10,
+    "hold_trend": 120,
+    "hold_tom": 9,
+    "hold_tsmom": 63,
+    "stop_vol_mult": 3.0,
+    "stop_min": 0.05,
+    "stop_max": 0.12,
+    "target_vol": 0.006,
+    "max_pos": 0.2,
+    "max_open": 8,
+    "dd_brake": 0.1,
+    "vol_scaling": false,
+    "mkt_vol_target": 0.15,
+    "er_balance": 0.35,
+    "er_impulse": 0.25,
+    "overext_k": 3.0,
+    "pause_ratio": 2.0
+  },
+  "universum": "UNIVERSE_V6",
+  "module": [],
+  "uebernommen": [
+    "+ Cash-Rendite (SGOV/BIL)",
+    "+ strengere Cluster-Caps (-30 %)"
+  ],
+  "kalender_bestanden": [],
+  "oos": {
+    "cagr": 0.12983295684649754,
+    "dd": -0.13511977504905148,
+    "sharpe": 1.0013541238259613,
+    "calmar": 0.9608730979559823
+  },
+  "bootstrap": {
+    "cagr_5_50_95": [
+      0.051036047819288013,
+      0.130855574544114,
+      0.2251910534442519
+    ],
+    "dd_5_50_95": [
+      -0.3032267665354184,
+      -0.1773540524589476,
+      -0.12097239858800753
+    ],
+    "sharpe_5_50_95": [
+      0.4375387237809732,
+      0.9997107926621249,
+      1.588486396344807
+    ]
+  },
+  "hinweis": "Nur Paper-Trading. Module nur nach bestandener Ablation."
+}

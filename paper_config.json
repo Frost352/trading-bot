@@ -1,0 +1,115 @@
+{
+  "erstellt": "2026-12-08",
+  "status": "NUR PAPER-TRADING",
+  "params": {
+    "rsi_entry": 15.0,
+    "rsi_exit": 70.0,
+    "sma_exit": 5,
+    "hold_rsi": 8,
+    "donch_in": 20,
+    "donch_out": 10,
+    "hold_trend": 120,
+    "hold_tom": 9,
+    "hold_tsmom": 63,
+    "stop_vol_mult": 3.5,
+    "stop_min": 0.05,
+    "stop_max": 0.12,
+    "target_vol": 0.006,
+    "max_pos": 0.2,
+    "max_open": 8,
+    "dd_brake": 0.1,
+    "vol_scaling": false,
+    "mkt_vol_target": 0.15,
+    "er_balance": 0.35,
+    "er_impulse": 0.25,
+    "overext_k": 3.0,
+    "pause_ratio": 2.0
+  },
+  "universum": {
+    "SPY": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "QQQ": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "IWM": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "EFA": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "EEM": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLE": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLF": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLV": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLY": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLP": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLI": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "XLU": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "TLT": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "IEF": [
+      "RSI2_LONG",
+      "TREND_LONG"
+    ],
+    "GLD": [
+      "TREND_LONG"
+    ],
+    "SLV": [
+      "TREND_LONG"
+    ],
+    "UUP": [
+      "TREND_LONG"
+    ],
+    "BTC/USD": [
+      "TREND_LONG"
+    ],
+    "ETH/USD": [
+      "TREND_LONG"
+    ]
+  },
+  "cash_yield_annahme": 0.03,
+  "kill_switch_drawdown": -0.215,
+  "paper_abnahme": {
+    "min_monate": 3,
+    "min_trades": 40,
+    "trades_pro_woche_erwartet": 2.3405376779643006,
+    "fill_abweichung_max_pct": 0.1
+  },
+  "backtest": {
+    "cagr": 0.18058430520507307,
+    "dd": -0.12807140822883767,
+    "sharpe": 1.1751014207745094,
+    "calmar": 1.4100282623769194
+  }
+}

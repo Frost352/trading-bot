@@ -1,121 +1,74 @@
-import json
-import os
-import urllib.request
-from dotenv import load_dotenv
-import yfinance as yf
-from strategies.sma_crossover import sma
-from strategies.rsi_strategy import rsi
+"""
+live_signals.py  -  Bruecke zwischen quant_core.py (validiert) und alpaca_trader.py (live)
+=========================================================================================
+Ersetzt in alpaca_trader.py:
+  * die Markt-Liste QUANT_V3_MARKETS  (validiertes ETF-Universum, ohne Einzelaktien, ohne TOM)
+  * die Funktion berechne_v3_signal   (nutzt jetzt EXAKT die Backtest-Signale)
+  * den Hebel                          (1,0x - nur das wurde validiert)
+  * Kill-Switch bei -21,5 % Drawdown
+"""
+from __future__ import annotations
 
-# .env-Datei mit dem Discord-Webhook laden
-load_dotenv()
-WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+import numpy as np
+import pandas as pd
 
-# Für den ersten Verbindungstest auf True lassen, danach auf False stellen
-TEST_MODUS = False
-STATUS_DATEI = "last_signal.json"
+from quant_core import DEFAULT_CLUSTER_CAPS, UNIVERSE_ETF, Params, features, make_signals
 
+P = Params()
+KILL_DD = -0.215            # 1,5 x Backtest-MaxDD (-14,3 % in v7) - bei neuem Backtest anpassen
+LIVE_LEVERAGE = 1.0         # validiert wurde nur 1,0x
 
-def sende_discord_nachricht(nachricht: str):
-    if not WEBHOOK_URL:
-        print("Hinweis: Keine DISCORD_WEBHOOK_URL in der .env-Datei gefunden.")
-        return
-
-    daten = json.dumps({"content": nachricht}).encode("utf-8")
-    anfrage = urllib.request.Request(
-        WEBHOOK_URL,
-        data=daten,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "GoldTradingBot/1.0",
-        },
-    )
-    with urllib.request.urlopen(anfrage, timeout=10) as antwort:
-        if antwort.status in (200, 204):
-            print("Discord-Benachrichtigung erfolgreich gesendet.")
-
-
-def lade_letzten_status() -> dict:
-    if os.path.exists(STATUS_DATEI):
-        with open(STATUS_DATEI, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-
-def speichere_status(status: dict):
-    with open(STATUS_DATEI, "w", encoding="utf-8") as f:
-        json.dump(status, f, indent=2)
-
-
-# 1. Aktuelle Gold-Daten abrufen und in 4h-Kerzen umwandeln
-ticker = yf.Ticker("GC=F")
-daten_1h = ticker.history(period="60d", interval="1h").dropna()
-daten_1h.index = daten_1h.index.tz_localize(None)
-
-daten = daten_1h.resample("4h").agg({
-    "Open": "first",
-    "High": "max",
-    "Low": "min",
-    "Close": "last",
-    "Volume": "sum",
-}).dropna()
-
-# 2. Indikatoren berechnen
-close = daten["Close"]
-sma_20 = sma(close, 20)
-sma_50 = sma(close, 50)
-sma_100 = sma(close, 100)
-rsi_14 = rsi(close, 14)
-
-aktueller_preis = close.iloc[-1]
-zeitstempel = str(daten.index[-1])
-trailing_stop = aktueller_preis * (1 - 0.025)
-
-# 3. Signale auswerten
-if sma_20.iloc[-2] <= sma_50.iloc[-2] and sma_20.iloc[-1] > sma_50.iloc[-1]:
-    sma_signal = "KAUFSIGNAL"
-    sma_text = "KAUFSIGNAL (Aufwärtskreuzung 20/50 SMA)"
-elif sma_20.iloc[-2] >= sma_50.iloc[-2] and sma_20.iloc[-1] < sma_50.iloc[-1]:
-    sma_signal = "VERKAUFSSIGNAL"
-    sma_text = "VERKAUFSSIGNAL (Abwärtskreuzung 20/50 SMA)"
-elif sma_20.iloc[-1] > sma_50.iloc[-1]:
-    sma_signal = "HALTEN"
-    sma_text = "AUFWÄRTSTREND AKTIV (Halten)"
-else:
-    sma_signal = "CASH"
-    sma_text = "SEITENLINIE / CASH"
-
-if aktueller_preis > sma_100.iloc[-1] and rsi_14.iloc[-2] <= 40 and rsi_14.iloc[-1] > 40:
-    rsi_signal = "KAUFSIGNAL"
-    rsi_text = "KAUFSIGNAL (RSI > 40 im Aufwärtstrend)"
-elif rsi_14.iloc[-2] >= 75 and rsi_14.iloc[-1] < 75:
-    rsi_signal = "VERKAUFSSIGNAL"
-    rsi_text = "VERKAUFSSIGNAL (RSI < 75)"
-else:
-    rsi_signal = "ABWARTEN"
-    rsi_text = "ABWARTEN"
-
-# 4. Terminal-Ausgabe
-report = (
-    f"**Gold-Check (GC=F) | Kerze: {zeitstempel}**\n"
-    f"• Kurs: **{aktueller_preis:.2f} $** | 2,5 % Trailing Stop: **{trailing_stop:.2f} $**\n"
-    f"• SMA Crossover (4h): **{sma_text}**\n"
-    f"• RSI Strategie (4h): **{rsi_text}** (RSI: {rsi_14.iloc[-1]:.1f})"
-)
-print("\n" + report.replace("**", ""))
-
-# 5. Prüfen, ob ein neues Signal vorliegt und noch nicht gemeldet wurde
-letzter_status = lade_letzten_status()
-aktueller_status = {
-    "zeitstempel": zeitstempel,
-    "sma_signal": sma_signal,
-    "rsi_signal": rsi_signal,
+# Validiertes Universum im Format der alpaca_trader.py (TOM und TSMOM_SHORT entfernt)
+LIVE_MARKETS = {
+    sym: {"yf": cfg["yf"], "cluster": cfg["cluster"], "is_crypto": cfg["crypto"],
+          "strats": [s for s in cfg["strats"] if s in ("RSI2_LONG", "TREND_LONG")]}
+    for sym, cfg in UNIVERSE_ETF.items()
 }
+LIVE_CLUSTER_CAPS = dict(DEFAULT_CLUSTER_CAPS)
 
-neues_echtes_signal = (
-    (sma_signal in ("KAUFSIGNAL", "VERKAUFSSIGNAL") or rsi_signal in ("KAUFSIGNAL", "VERKAUFSSIGNAL"))
-    and aktueller_status != letzter_status
-)
 
-if TEST_MODUS or neues_echtes_signal:
-    sende_discord_nachricht(report)
-    speichere_status(aktueller_status)
+def berechne_v3_signal(df_closed: pd.DataFrame, strat_typ: str, dom_heute: int = 0) -> dict:
+    """Gleiche Rueckgabe wie die alte Funktion, aber Signale kommen aus quant_core
+    (identischer Code wie im Backtest). df_closed = nur ABGESCHLOSSENE Tageskerzen."""
+    df = df_closed[["Open", "High", "Low", "Close"]].astype(float)
+    f = features(df, P)
+    spy_bear = pd.Series(False, index=df.index)          # nur fuer TSMOM (nicht genutzt)
+    s = make_signals(df, f, strat_typ, P, spy_bear)
+    kurs = float(df["Close"].iloc[-1])
+    vol20 = float(f["VOL20"].iloc[-1])
+    cat = round(min(P.stop_max, max(P.stop_min, vol20 * P.stop_vol_mult)), 4)
+    ent, ex, score = bool(s["ent"][-1]), bool(s["ex"][-1]), float(s["score"][-1])
+    sma200, sma50 = float(f["SMA200"].iloc[-1]), float(f["SMA50"].iloc[-1])
+    rsi2, hi = float(f["RSI2"].iloc[-1]), float(f["HIGH_IN"].iloc[-1])
+    over = bool(pd.notna(sma200) and kurs > sma200)
+    if strat_typ == "RSI2_LONG":
+        if ent:
+            diag = f"SIGNAL AKTIV! RSI2 {rsi2:.1f} < {P.rsi_entry:.0f} (>SMA200)"
+        elif not over:
+            diag = f"Unter SMA200 ({kurs:.2f} <= {sma200:.2f})"
+        elif not bool(f["VOLA_OK"].iloc[-1]):
+            diag = f"Vola-Pause ({vol20 * 100:.2f}%)"
+        else:
+            diag = f"Trend OK (>SMA200) | RSI2 {rsi2:.1f} (Ziel <{P.rsi_entry:.0f})"
+    else:
+        ab = (kurs / hi - 1.0) * 100.0 if pd.notna(hi) and hi > 0 else 0.0
+        if ent:
+            diag = f"AUSBRUCH AKTIV! +{ab:.2f}% ueber {P.donch_in}d-High"
+        elif not over:
+            diag = f"Unter SMA200 ({kurs:.2f} <= {sma200:.2f})"
+        elif sma50 <= sma200:
+            diag = f"SMA50 <= SMA200 ({sma50:.2f} <= {sma200:.2f})"
+        else:
+            diag = f"Trend OK | {P.donch_in}d-High {hi:.2f} ({ab:+.2f}%)"
+    return {"ent": ent, "ex": ex, "score": score, "vol20": vol20, "cat_stop_pct": cat,
+            "diag": diag, "over_sma200": over}
+
+
+def pruefe_kill_switch(konto: dict, curr_dd: float, meldungen: list) -> bool:
+    """True = keine neuen Einstiege. Bleibt aktiv, bis du konto['kill_switch']=false setzt
+    UND peak_equity auf das aktuelle Eigenkapital zuruecksetzt (manuell, nach Pruefung)."""
+    if curr_dd <= KILL_DD and not konto.get("kill_switch", False):
+        konto["kill_switch"] = True
+        meldungen.append(f"**[KILL-SWITCH]** Drawdown {curr_dd * 100:.1f} % <= {KILL_DD * 100:.1f} % - "
+                         f"keine neuen Einstiege. Bestehende Positionen laufen regulaer aus.")
+    return bool(konto.get("kill_switch", False))
