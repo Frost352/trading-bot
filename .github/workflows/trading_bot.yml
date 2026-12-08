@@ -24,19 +24,20 @@ jobs:
       - name: Pakete installieren
         run: pip install pandas yfinance python-dotenv backtesting
 
-      - name: Trading-Bot ausführen
+- name: Run Quant v8 Bot
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python alpaca_trader.py
 
-      - name: Kontostand & Trade-Journal sichern
+      - name: Sync Bot State
         run: |
-          git config user.name "Trading Bot"
+          git config user.name "quant-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add -f alpaca_account.json alpaca_journal.csv || true
+          git add alpaca_account.json alpaca_journal.csv bot_telemetry.json
           if ! git diff --cached --quiet; then
-            git commit -m "Auto-Update: Bot-Kontostand & Journal"
+            git commit -m "chore: sync quant v8 state"
+            git pull --rebase -X theirs
             git push
           fi

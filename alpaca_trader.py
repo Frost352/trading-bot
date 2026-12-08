@@ -34,7 +34,7 @@ KONTO_DATEI = "alpaca_account.json"
 JOURNAL_DATEI = "alpaca_journal.csv"
 TELEMETRIE_DATEI = "bot_telemetry.json"
 
-STARTKAPITAL = 90_000.0
+STARTKAPITAL = 100_000.0
 MAX_OVERNIGHT_LEVERAGE = LIVE_LEVERAGE   # 1.0x (aus live_signals.py / quant_core.py)
 BASIS_TAGES_VOLA = 0.006
 BASIS_MAX_POS = 0.20
@@ -524,39 +524,49 @@ for key in ALLE_SLOT_KEYS:
     sym, strat_typ = key.split(" | ")
     signale_map[key] = berechne_v3_signal(daily_closed_map[sym], strat_typ, dom_heute)
 
-# 5B. Broker-Positionen mit lokalem Zustand abgleichen (importiert bestehende Alpaca-Positionen!)
+# 5B. Broker-Positionen & Cash-Stand direkt mit Alpaca abgleichen
 for sym, cfg in QUANT_V3_MARKETS.items():
     broker_key = sym.replace("/", "")
     b_pos = broker_positionen_by_sym.get(broker_key)
     sym_slots = [f"{sym} | {st}" for st in cfg["strats"]]
-    lokal_offen = any(konto["buckets"][k].get("position") is not None for k in sym_slots)
+    offene_slots_sym = [k for k in sym_slots if konto["buckets"][k].get("position") is not None]
 
-    if b_pos is not None and not lokal_offen:
-        # Falls JSON im Cloud-Runner zurückgesetzt wurde: Position aus Alpaca übernehmen statt neu zu kaufen!
-        ziel_slot = sym_slots[0]
-        for k in sym_slots:
-            if signale_map[k]["ent"]:
-                ziel_slot = k
-                break
+    if b_pos is not None:
         qty_b = float(b_pos.get("qty", 0.0))
         entry_b = float(b_pos.get("avg_entry_price", live_kurse[sym]))
         inv_b = round(qty_b * entry_b, 2)
-        cat_pct = signale_map[ziel_slot]["cat_stop_pct"]
-        cat_sl_b = round(entry_b * (1.0 - cat_pct), 2)
 
-        konto["buckets"][ziel_slot]["position"] = {
-            "entry_time": neuester_zeitstempel,
-            "entry_price": round(entry_b, 2),
-            "units": qty_b,
-            "investiert_usd": inv_b,
-            "trailing_sl": cat_sl_b,
-            "cat_stop": cat_sl_b,
-            "tage_gehalten": 0,
-            "teilgewinn_genommen": False,
-        }
-        konto["cash_pool"] = round(float(konto["cash_pool"]) - inv_b, 2)
-        print(f"Broker-Sync: Bestehende Alpaca-Position {broker_key} ({qty_b} @ {entry_b:.2f} $) in [{ziel_slot}] übernommen.")
+        if not offene_slots_sym:
+            ziel_slot = sym_slots[0]
+            for k in sym_slots:
+                if signale_map[k]["ent"]:
+                    ziel_slot = k
+                    break
+            cat_pct = signale_map[ziel_slot]["cat_stop_pct"]
+            cat_sl_b = round(entry_b * (1.0 - cat_pct), 2)
+            konto["buckets"][ziel_slot]["position"] = {
+                "entry_time": neuester_zeitstempel,
+                "entry_price": round(entry_b, 2),
+                "units": qty_b,
+                "investiert_usd": inv_b,
+                "trailing_sl": cat_sl_b,
+                "cat_stop": cat_sl_b,
+                "tage_gehalten": 0,
+                "teilgewinn_genommen": False,
+            }
+            print(f"Broker-Sync: Bestehende Alpaca-Position {broker_key} ({qty_b} @ {entry_b:.2f} $) in [{ziel_slot}] übernommen.")
+        else:
+            # Falls auf Alpaca teilverkauft wurde, Stückzahl & Einsatz im aktiven Slot exakt angleichen
+            akt_slot = offene_slots_sym[0]
+            pos_lokal = konto["buckets"][akt_slot]["position"]
+            if abs(float(pos_lokal["units"]) - qty_b) > 1e-5:
+                pos_lokal["units"] = qty_b
+                pos_lokal["entry_price"] = round(entry_b, 2)
+                pos_lokal["investiert_usd"] = inv_b
 
+# Cash-Pool exakt auf das reale Alpaca-Cash synchronisieren
+if abs(float(konto.get("cash_pool", 0.0)) - broker_cash) > 1.0:
+    konto["cash_pool"] = round(broker_cash, 2)
 # 5C. Externe Schließungen auf Alpaca synchronisieren
 for key, bucket in konto["buckets"].items():
     if bucket.get("position") is None:

@@ -28,8 +28,8 @@ HOST = "127.0.0.1"
 PORT = 8050
 MAX_OVERNIGHT_SPREAD_PCT = 0.20
 MAX_OFFENE_POS = 8
-MAX_OVERNIGHT_HEBEL = 1.5
-
+MAX_OVERNIGHT_HEBEL = 1.0
+KILL_SWITCH_DD = -21.5
 ASSETS = {
     "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.20, "dxy_filter": False, "is_crypto": True, "sektor": "KRYPTO 24/7"},
     "ETH/USD": {"yf_ticker": "ETH-USD", "anteil": 0.15, "dxy_filter": False, "is_crypto": True, "sektor": "KRYPTO 24/7"},
@@ -412,7 +412,7 @@ def lade_terminal_daten() -> dict:
     dxy_info, bars_map = hole_historische_basis()
     live_kurse, live_spreads = hole_live_kurse_und_spreads(us_hauptboerse)
 
-    konto = {"startkapital": 90_000.0, "cash_pool": 90_000.0, "buckets": {}}
+    konto = {"startkapital": 100_000.0, "cash_pool": 100_000.0, "buckets": {}}
     if os.path.exists(KONTO_DATEI):
         try:
             with open(KONTO_DATEI, "r", encoding="utf-8") as f:
@@ -522,7 +522,7 @@ def lade_terminal_daten() -> dict:
             "in_charts": sym_b in ASSETS,
         })
 
-    start_kap = float(konto.get("startkapital", 90_000.0))
+    start_kap = float(konto.get("startkapital", 100_000.0))
     if "cash_pool" in konto:
         gesamt_cash = round(float(konto.get("cash_pool", start_kap)), 2)
     else:
@@ -763,7 +763,8 @@ def lade_terminal_daten() -> dict:
 
     return {
         "stand": jetzt_de.strftime("%d.%m.%Y %H:%M:%S"),
-        "engine": telemetrie.get("engine", f"Quant v3 Daily-Breadth (17 Märkte | {max_hebel:.1f}x)"),
+        "engine": telemetrie.get("engine", f"Quant v8 ETF/FX/Crypto (19 Märkte | {max_hebel:.1f}x)"),
+        "kill_switch": bool(telemetrie.get("kill_switch", False)),
         "cloud_stand": telemetrie.get("aktualisiert", "Warte auf Cloud-Run"),
         "sync_status": _GIT_SYNC["status"],
         "session_24_5_aktiv": session_24_5_aktiv,
