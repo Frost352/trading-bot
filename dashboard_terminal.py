@@ -27,6 +27,8 @@ TELEMETRIE_DATEI = "bot_telemetry.json"
 HOST = "127.0.0.1"
 PORT = 8050
 MAX_OVERNIGHT_SPREAD_PCT = 0.20
+MAX_OFFENE_POS = 8
+MAX_OVERNIGHT_HEBEL = 1.5
 
 ASSETS = {
     "BTC/USD": {"yf_ticker": "BTC-USD", "anteil": 0.20, "dxy_filter": False, "is_crypto": True, "sektor": "KRYPTO 24/7"},
@@ -72,9 +74,8 @@ def berechne_wilder_rsi(close: pd.Series, n: int = 2) -> pd.Series:
     return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
 
 
-def berechne_quant_v2_indikatoren(yf_ticker: str, kurs_live: float, heute_de: datetime) -> dict:
-    """Berechnet Daily-Quant-v2-Kennzahlen (RSI2, SMA200, Donchian-20d, TOM_26 & Cat-Stop)."""
-    tage_bis_26 = (26 - heute_de.day) if heute_de.day <= 26 else (26 + (30 - heute_de.day))
+def berechne_quant_daily_basis(yf_ticker: str, fallback_kurs: float) -> dict:
+    """Berechnet gecachte Daily-Kennzahlen (RSI2, SMA200, Donchian-20d & Cat-Stop)."""
     try:
         df_d = yf.Ticker(yf_ticker).history(period="18mo", interval="1d", auto_adjust=True)
         df_d = df_d[["Open", "High", "Low", "Close", "Volume"]].dropna()
@@ -91,29 +92,21 @@ def berechne_quant_v2_indikatoren(yf_ticker: str, kurs_live: float, heute_de: da
         sma200_d = float(close_d.rolling(200).mean().iloc[-1]) if len(close_d) >= 200 else float(close_d.iloc[-1])
         sma50_d = float(close_d.rolling(50).mean().iloc[-1]) if len(close_d) >= 50 else float(close_d.iloc[-1])
         rsi2_d = round(float(berechne_wilder_rsi(close_d, 2).iloc[-1]), 1)
-
         high20_prev = float(high_d.rolling(20).max().iloc[-2]) if len(high_d) >= 21 else float(high_d.max())
-        dist_high20_pct = round(((kurs_live - high20_prev) / max(1e-9, high20_prev)) * 100.0, 2)
 
         return {
             "rsi2": rsi2_d,
             "sma200_d": round(sma200_d, 2),
             "sma50_d": round(sma50_d, 2),
-            "trend_d_ok": bool((kurs_live > sma200_d) and (sma50_d > sma200_d)),
             "high20_prev": round(high20_prev, 2),
-            "dist_high20_pct": dist_high20_pct,
-            "tage_bis_26": tage_bis_26,
             "cat_sl_pct": cat_sl_pct,
         }
     except Exception:
         return {
             "rsi2": 50.0,
-            "sma200_d": round(kurs_live, 2),
-            "sma50_d": round(kurs_live, 2),
-            "trend_d_ok": True,
-            "high20_prev": round(kurs_live * 1.02, 2),
-            "dist_high20_pct": -2.0,
-            "tage_bis_26": tage_bis_26,
+            "sma200_d": round(fallback_kurs, 2),
+            "sma50_d": round(fallback_kurs, 2),
+            "high20_prev": round(fallback_kurs * 1.02, 2),
             "cat_sl_pct": 6.0,
         }
 
@@ -244,7 +237,7 @@ def hole_live_kurse_und_spreads(us_hauptboerse: bool) -> tuple[dict[str, float],
 
 
 def hole_alpaca_live_positionen(telemetrie: dict) -> tuple[list[dict], str]:
-    """Lädt alle offenen Positionen live von Alpaca (inkl. manueller Trades), mit Fallback auf Cloud-Telemetrie."""
+    """Lädt alle offenen Positionen live von Alpaca (inkl. aller 17 Quant-v3-Märkte), mit Fallback auf Telemetrie."""
     if ALPACA_KEY and ALPACA_SECRET:
         try:
             req = urllib.request.Request(
@@ -384,6 +377,7 @@ def hole_historische_basis() -> tuple[dict, dict]:
         daily_ema21 = float(ema(daily_close, 21).iloc[-1]) if len(daily_close) >= 21 else float(ema(close, 21).iloc[-1])
         atr_pct = berechne_atr_pct(df_4h)
         dyn_sl_pct = berechne_dynamischen_stop_pct(atr_pct)
+        q_daily = berechne_quant_daily_basis(cfg["yf_ticker"], float(close.iloc[-1]))
 
         bars_map[sym] = {
             "df_1h": df_1h,
@@ -395,6 +389,7 @@ def hole_historische_basis() -> tuple[dict, dict]:
             "bb_l": bollinger_lower(close, 20, 1.5),
             "daily_ema21": round(daily_ema21, 2),
             "dyn_sl_pct": dyn_sl_pct,
+            "q_daily": q_daily,
             "kerzen_15m": _baue_kerzen_liste(df_15m, 60),
             "kerzen_1h": _baue_kerzen_liste(df_1h, 60),
             "kerzen_4h": _baue_kerzen_liste(df_4h, 60),
@@ -410,11 +405,14 @@ def hole_historische_basis() -> tuple[dict, dict]:
 
 def lade_terminal_daten() -> dict:
     sync_git_im_hintergrund()
+    jetzt_de = datetime.now(ZoneInfo("Europe/Berlin"))
+    tage_bis_26 = (26 - jetzt_de.day) if jetzt_de.day <= 26 else (26 + (30 - jetzt_de.day))
+
     session_24_5_aktiv, us_hauptboerse, session_name = aktuelle_us_session()
     dxy_info, bars_map = hole_historische_basis()
     live_kurse, live_spreads = hole_live_kurse_und_spreads(us_hauptboerse)
 
-    konto = {"startkapital": 90_000.0, "buckets": {}}
+    konto = {"startkapital": 90_000.0, "cash_pool": 90_000.0, "buckets": {}}
     if os.path.exists(KONTO_DATEI):
         try:
             with open(KONTO_DATEI, "r", encoding="utf-8") as f:
@@ -431,6 +429,14 @@ def lade_terminal_daten() -> dict:
             pass
 
     broker_positionen, broker_pos_quelle = hole_alpaca_live_positionen(telemetrie)
+    broker_price_map: dict[str, float] = {}
+    for p in broker_positionen:
+        s_raw = str(p.get("symbol", ""))
+        cp = float(p.get("current_price", 0.0))
+        if s_raw and cp > 0:
+            broker_price_map[s_raw] = cp
+            if s_raw.endswith("USD") and "/" not in s_raw and len(s_raw) > 3:
+                broker_price_map[f"{s_raw[:-3]}/USD"] = cp
 
     journal_rows = []
     if os.path.exists(JOURNAL_DATEI):
@@ -441,7 +447,6 @@ def lade_terminal_daten() -> dict:
         except Exception:
             pass
 
-    maerkte_payload = {}
     ereignisse = []
     journal_tabelle = []
 
@@ -473,10 +478,104 @@ def lade_terminal_daten() -> dict:
             "text": f"{strat_full} • Exit {row.get('Ausstieg_Kurs')} $ ({pnl_v:+.2f} $ | {grund_txt})",
         })
 
-    gesamt_wert = 0.0
-    gesamt_cash = 0.0
+    # Globale Quant-v3-Bilanz über ALLE 17 Märkte (inkl. MSFT, AAPL, AMZN, SPY, XLE usw.)
+    buckets = konto.get("buckets", {})
+    aktive_bot_positionen = []
+    investiert_wert_gesamt = 0.0
     gesamt_trades = 0
     aktive_pos_gesamt = 0
+    offene_slot_keys = set()
+
+    for b_key, b_val in buckets.items():
+        gesamt_trades += int(b_val.get("trades", 0))
+        pos = b_val.get("position")
+        if pos is None:
+            continue
+        offene_slot_keys.add(b_key)
+        aktive_pos_gesamt += 1
+        sym_b = b_key.split(" | ")[0]
+        strat_b = b_key.split(" | ")[1] if " | " in b_key else "V3"
+        kurs_b = (
+            broker_price_map.get(sym_b)
+            or broker_price_map.get(sym_b.replace("/", ""))
+            or live_kurse.get(sym_b)
+            or float(pos.get("entry_price", 0.0))
+        )
+        units_b = float(pos.get("units", 0.0))
+        inv_b = float(pos.get("investiert_usd", 0.0))
+        pos_w = units_b * kurs_b
+        pnl_b = pos_w - inv_b
+        pnl_pct_b = (pnl_b / inv_b * 100.0) if inv_b > 0 else 0.0
+        investiert_wert_gesamt += pos_w
+
+        aktive_bot_positionen.append({
+            "slot": b_key,
+            "symbol": sym_b,
+            "strategie": strat_b,
+            "units": units_b,
+            "entry": round(float(pos.get("entry_price", 0.0)), 2),
+            "live": round(kurs_b, 2),
+            "sl": round(float(pos.get("cat_stop", pos.get("trailing_sl", 0.0))), 2),
+            "tage": int(pos.get("tage_gehalten", 0)),
+            "pnl": round(pnl_b, 2),
+            "pnl_pct": round(pnl_pct_b, 2),
+            "in_charts": sym_b in ASSETS,
+        })
+
+    start_kap = float(konto.get("startkapital", 90_000.0))
+    if "cash_pool" in konto:
+        gesamt_cash = round(float(konto.get("cash_pool", start_kap)), 2)
+    else:
+        gesamt_cash = round(sum(float(b.get("cash", 0.0)) for b in buckets.values()), 2)
+
+    gesamt_wert = round(gesamt_cash + investiert_wert_gesamt, 2)
+    if gesamt_wert <= 0 and aktive_pos_gesamt == 0 and gesamt_cash == 0:
+        gesamt_wert = start_kap
+        gesamt_cash = start_kap
+
+    gesamt_pnl = round(gesamt_wert - start_kap, 2)
+    gesamt_pct = (gesamt_pnl / start_kap) * 100.0 if start_kap > 0 else 0.0
+    max_hebel = float(telemetrie.get("max_overnight_hebel", MAX_OVERNIGHT_HEBEL))
+    aktueller_hebel = round(investiert_wert_gesamt / max(1.0, gesamt_wert), 2)
+    margin_genutzt = round(max(0.0, -gesamt_cash), 2)
+    hebel_auslastung_pct = round(min(100.0, (aktueller_hebel / max(0.1, max_hebel)) * 100.0), 1)
+
+    # 17-Märkte Quant-v3 Signal-Radar aus Telemetrie aufbauen & priorisieren
+    tel_signale = telemetrie.get("signale", {})
+    v3_radar = []
+    for slot_key, s_info in tel_signale.items():
+        sym_r = str(s_info.get("symbol", slot_key.split(" | ")[0]))
+        strat_r = slot_key.split(" | ")[1] if " | " in slot_key else "V3"
+        info_txt = str(s_info.get("info", ""))
+        ist_offen = slot_key in offene_slot_keys
+        ist_kauf = bool(s_info.get("kauf", False))
+        im_trend = ("Trend OK" in info_txt) or ("AKTIV" in info_txt) or ("26.)!" in info_txt)
+
+        if ist_offen:
+            prio, badge, cls = 0, "LONG", "pill-ok"
+        elif ist_kauf:
+            prio, badge, cls = 1, "SIGNAL!", "pill-gold"
+        elif im_trend:
+            prio, badge, cls = 2, "TREND", "pill-info"
+        else:
+            prio, badge, cls = 3, "FILTER", "mut"
+
+        kurz_info = info_txt.replace("SIGNAL AKTIV! ", "").replace("Trend OK (>SMA200) | ", "").replace("Trend OK | ", "")
+        v3_radar.append({
+            "slot": slot_key,
+            "symbol": sym_r,
+            "strategie": strat_r,
+            "badge": badge,
+            "cls": cls,
+            "info": kurz_info,
+            "full_info": info_txt,
+            "in_charts": sym_r in ASSETS,
+            "prio": prio,
+        })
+    v3_radar.sort(key=lambda x: (x["prio"], x["symbol"], x["strategie"]))
+
+    # 7 Cockpit-Märkte mit Chart, Footprint & Liquiditätswänden
+    maerkte_payload = {}
     dxy_makro_ok = dxy_info["makro_ok"]
     tel_maerkte = telemetrie.get("maerkte", {})
 
@@ -495,9 +594,12 @@ def lade_terminal_daten() -> dict:
         daily_ema21 = float(tel_sym.get("daily_ema21", b_data["daily_ema21"]))
         daily_trend_ok = kurs > daily_ema21
         dyn_sl_pct = float(tel_sym.get("dyn_sl_pct", b_data["dyn_sl_pct"]))
-        q2_info = berechne_quant_v2_indikatoren(
-            cfg["yf_ticker"], kurs, datetime.now(ZoneInfo("Europe/Berlin"))
-        )
+
+        qd = b_data["q_daily"]
+        high20_prev = float(qd["high20_prev"])
+        dist_high20_pct = round(((kurs - high20_prev) / max(1e-9, high20_prev)) * 100.0, 2)
+        trend_d_ok = bool((kurs > qd["sma200_d"]) and (qd["sma50_d"] > qd["sma200_d"]))
+
         poc = float(df_4h["POC"].iloc[-1]) if pd.notna(df_4h["POC"].iloc[-1]) else kurs
         val = float(df_4h["VAL"].iloc[-1]) if pd.notna(df_4h["VAL"].iloc[-1]) else kurs * 0.98
         vah = float(df_4h["VAH"].iloc[-1]) if pd.notna(df_4h["VAH"].iloc[-1]) else kurs * 1.02
@@ -532,33 +634,20 @@ def lade_terminal_daten() -> dict:
                     "label": f"{m_typ} {float(row.get('Ausstieg_Kurs', 0.0)):.2f}",
                 })
 
-        sym_buckets = []
-        sym_wert = 0.0
-        sym_pnl = 0.0
         aktive_pos = 0
         avg_entry = None
         min_sl = None
         be_safe = False
 
-        for b_key, b_val in konto.get("buckets", {}).items():
+        for b_key, b_val in buckets.items():
             if not b_key.startswith(f"{sym} | "):
                 continue
-            gesamt_trades += int(b_val.get("trades", 0))
-            cash_b = float(b_val.get("cash", 0.0))
-            gesamt_cash += cash_b
             pos = b_val.get("position")
             if pos is not None:
                 aktive_pos += 1
-                aktive_pos_gesamt += 1
-                pos_w = float(pos["units"]) * kurs
-                pnl_b = pos_w - float(pos["investiert_usd"])
-                sym_wert += pos_w + cash_b
-                sym_pnl += pnl_b
                 avg_entry = float(pos["entry_price"])
-                min_sl = float(pos["trailing_sl"])
-                if pos.get("teilgewinn_genommen"):
-                    be_safe = True
-
+                min_sl = float(pos.get("cat_stop", pos.get("trailing_sl", avg_entry * 0.94)))
+                be_safe = bool(pos.get("teilgewinn_genommen", False))
                 open_ts = _parse_trade_ts_berlin(str(pos.get("entry_time", "")), cfg["is_crypto"])
                 if open_ts is not None:
                     marker_events.append({
@@ -567,25 +656,6 @@ def lade_terminal_daten() -> dict:
                         "preis": round(avg_entry, 2),
                         "label": f"LONG {avg_entry:.2f}",
                     })
-
-                sym_buckets.append({
-                    "name": b_key.split(" | ")[1],
-                    "status": "INVESTIERT",
-                    "units": pos["units"],
-                    "entry": pos["entry_price"],
-                    "sl": pos["trailing_sl"],
-                    "be_safe": bool(pos.get("teilgewinn_genommen", False)),
-                    "pnl": round(pnl_b, 2),
-                })
-            else:
-                sym_wert += cash_b
-                sym_buckets.append({
-                    "name": b_key.split(" | ")[1],
-                    "status": "CASH",
-                    "cash": round(cash_b, 2),
-                    "be_safe": False,
-                    "pnl": 0.0,
-                })
 
         tf_kerzen = {}
         for tf_key, src_list, max_min in [
@@ -605,8 +675,6 @@ def lade_terminal_daten() -> dict:
         chg_4h = ((kurs / float(close.iloc[-2])) - 1) * 100 if len(close) >= 2 else 0.0
         chg_24h = ((kurs / float(close.iloc[-7])) - 1) * 100 if len(close) >= 7 else 0.0
 
-        gesamt_wert += sym_wert
-
         trend_score = 30 if kurs > float(s100.iloc[-1]) else 0
         d1_score = 20 if daily_trend_ok else 0
         ema_score = 20 if float(e9.iloc[-1]) > float(e21.iloc[-1]) else 0
@@ -614,32 +682,25 @@ def lade_terminal_daten() -> dict:
         delta_score = 15 if delta > 0 else 0
         treiber_score = trend_score + d1_score + ema_score + poc_score + delta_score
 
-        if not makro_ok:
-            signal_status = "PAUSIERT (DXY)"
-            diagnose = f"DXY {dxy_info['kurs']:.2f} > SMA50 {dxy_info['sma50']:.2f} – Edelmetall-Filter aktiv."
-        elif not cfg["is_crypto"] and not session_24_5_aktiv:
-            signal_status = "WOCHENENDE"
-            diagnose = "24/5-Pause am Wochenende – Krypto läuft 24/7 weiter."
-        elif not spread_ok:
-            signal_status = f"SPREAD {spread_pct:.2f}%"
-            diagnose = f"Overnight-Spread ({spread_pct:.2f} %) > {MAX_OVERNIGHT_SPREAD_PCT:.2f} % Schutzgrenze."
-        elif aktive_pos > 0:
-            be_txt = " | BE-SAFE" if be_safe else ""
-            signal_status = f"AKTIV ({aktive_pos}/3{be_txt})"
-            diagnose = f"ATR-Stop ({dyn_sl_pct * 100:.1f} %) bei {min_sl:,.2f} $ | +2% Ziel: {avg_entry * 1.02:,.2f} $."
-        elif not daily_trend_ok:
-            signal_status = "D1-FILTER"
-            diagnose = f"Kurs unter Daily EMA21 ({daily_ema21:,.2f} $) – warte auf Tages-Trend."
-        elif vp_ok and kurs > float(s100.iloc[-1]):
-            signal_status = "24/5 BEREIT • TRIGGER"
-            diagnose = f"D1+POC+Delta grün | ATR-Stop {dyn_sl_pct * 100:.1f} %. Warte auf Einstieg."
+        if aktive_pos > 0:
+            signal_status = f"QUANT v3 LONG"
+            diagnose = f"Cat-Stop bei {min_sl:,.2f} $ | Einstieg: {avg_entry:,.2f} $."
+        elif kurs <= qd["sma200_d"]:
+            signal_status = "UNTER SMA200"
+            diagnose = f"Tageskurs ({kurs:,.2f} $) unter SMA200 ({qd['sma200_d']:,.2f} $) – v3-Filter aktiv."
+        elif qd["rsi2"] < 15.0:
+            signal_status = "RSI(2) < 15!"
+            diagnose = f"Quant-v3 RSI2_LONG scharf ({qd['rsi2']}) über SMA200."
+        elif dist_high20_pct >= 0 and trend_d_ok:
+            signal_status = "20D-AUSBRUCH!"
+            diagnose = f"Quant-v3 TREND_LONG Ausbruch (+{dist_high20_pct:.1f}% über 20d-High)."
         else:
-            signal_status = "24/5 SCAN • FILTER"
-            diagnose = f"Kurs {'über' if kurs > poc else 'unter'} POC ({poc:,.2f} $) | Delta {'+' if delta > 0 else '-'} | ATR-SL {dyn_sl_pct * 100:.1f} %."
+            signal_status = "V3 SCAN • TREND"
+            diagnose = f"Über SMA200 ({qd['sma200_d']:,.2f} $) | RSI2 {qd['rsi2']} | Cat-SL -{qd['cat_sl_pct']:.1f}%."
 
         ereignisse.append({
-            "zeit": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M:%S"),
-            "typ": "SCAN" if vp_ok else "FILTER",
+            "zeit": jetzt_de.strftime("%H:%M:%S"),
+            "typ": "SCAN" if kurs > qd["sma200_d"] else "FILTER",
             "text": f"{sym} ({kurs:,.2f} $) • {signal_status} • {diagnose}",
         })
 
@@ -676,30 +737,19 @@ def lade_terminal_daten() -> dict:
             "kerzen_tf": tf_kerzen,
             "footprint": fp["bins"],
             "waende": fp["waende"],
-            "buckets": sym_buckets,
-            "sym_wert": round(sym_wert, 2),
-            "sym_pnl": round(sym_pnl, 2),
             "aktive_pos": aktive_pos,
             "avg_entry": avg_entry,
-            "tp_target": round(avg_entry * 1.02, 2) if avg_entry else None,
+            "tp_target": None,
             "min_sl": min_sl,
             "be_safe": be_safe,
-            "q2_rsi2": q2_info["rsi2"],
-            "q2_sma200_d": q2_info["sma200_d"],
-            "q2_trend_d_ok": q2_info["trend_d_ok"],
-            "q2_high20_prev": q2_info["high20_prev"],
-            "q2_dist_high20_pct": q2_info["dist_high20_pct"],
-            "q2_tage_bis_26": q2_info["tage_bis_26"],
-            "q2_cat_sl_pct": q2_info["cat_sl_pct"],
+            "q2_rsi2": qd["rsi2"],
+            "q2_sma200_d": qd["sma200_d"],
+            "q2_trend_d_ok": trend_d_ok,
+            "q2_high20_prev": high20_prev,
+            "q2_dist_high20_pct": dist_high20_pct,
+            "q2_tage_bis_26": tage_bis_26,
+            "q2_cat_sl_pct": qd["cat_sl_pct"],
         }
-
-    start_kap = float(konto.get("startkapital", 90_000.0))
-    if gesamt_wert <= 0:
-        gesamt_wert = start_kap
-        gesamt_cash = start_kap
-
-    gesamt_pnl = gesamt_wert - start_kap
-    gesamt_pct = (gesamt_pnl / start_kap) * 100
 
     equity_punkte = [start_kap]
     laufend = start_kap
@@ -709,26 +759,34 @@ def lade_terminal_daten() -> dict:
     equity_punkte.append(round(gesamt_wert, 2))
 
     wins = sum(1 for r in journal_rows if float(r.get("Gewinn_USD", 0.0)) > 0)
-    win_rate = round((wins / len(journal_rows)) * 100, 1) if journal_rows else 42.2
+    win_rate = round((wins / len(journal_rows)) * 100, 1) if journal_rows else 64.5
 
     return {
-        "stand": datetime.now(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M:%S"),
+        "stand": jetzt_de.strftime("%d.%m.%Y %H:%M:%S"),
+        "engine": telemetrie.get("engine", f"Quant v3 Daily-Breadth (17 Märkte | {max_hebel:.1f}x)"),
         "cloud_stand": telemetrie.get("aktualisiert", "Warte auf Cloud-Run"),
         "sync_status": _GIT_SYNC["status"],
         "session_24_5_aktiv": session_24_5_aktiv,
         "us_hauptboerse": us_hauptboerse,
         "session_name": session_name,
         "startkapital": start_kap,
-        "gesamt_wert": round(gesamt_wert, 2),
-        "gesamt_cash": round(gesamt_cash, 2),
-        "gesamt_pnl": round(gesamt_pnl, 2),
+        "gesamt_wert": gesamt_wert,
+        "gesamt_cash": gesamt_cash,
+        "margin_genutzt": margin_genutzt,
+        "aktueller_hebel": aktueller_hebel,
+        "max_overnight_hebel": max_hebel,
+        "hebel_auslastung_pct": hebel_auslastung_pct,
+        "gesamt_pnl": gesamt_pnl,
         "gesamt_pct": round(gesamt_pct, 2),
         "aktive_pos_gesamt": aktive_pos_gesamt,
+        "max_offene_pos": MAX_OFFENE_POS,
+        "aktive_bot_positionen": aktive_bot_positionen,
         "broker_positionen": broker_positionen,
         "broker_pos_quelle": broker_pos_quelle,
+        "broker_regt_bp": round(float(telemetrie.get("broker_regt_bp", 0.0)), 2),
+        "v3_radar": v3_radar,
         "gesamt_trades": gesamt_trades,
         "win_rate": win_rate,
-        "auslastung_pct": round(((gesamt_wert - gesamt_cash) / gesamt_wert) * 100, 1) if gesamt_wert > 0 else 0.0,
         "dxy": dxy_info,
         "equity_punkte": equity_punkte,
         "journal": journal_tabelle,
@@ -741,7 +799,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<title>QUANT DESK • PRO 24/5 LIVE TERMINAL</title>
+<title>QUANT DESK v3 • 17-MÄRKTE LIVE TERMINAL</title>
 <style>
   :root {
     --bg: #080c14;
@@ -978,7 +1036,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     align-items: center;
   }
   .kpi-lbl { color: var(--muted); font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.4px; }
-  .kpi-val { font-size: 12.5px; font-weight: 700; }
+  .kpi-val { font-size: 12px; font-weight: 700; }
 
   .workspace {
     display: flex;
@@ -997,7 +1055,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
   .bottom-area {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: 1.45fr 0.9fr 0.9fr 0.9fr 1.05fr;
     gap: 6px;
     flex: 1;
     min-height: 0;
@@ -1035,10 +1093,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .gld { color: var(--gold); }
   .mut { color: var(--muted); }
 
-  .pill-ok { background: var(--green-soft); color: var(--green); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
-  .pill-warn { background: var(--red-soft); color: var(--red); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
-  .pill-info { background: var(--accent-soft); color: var(--accent); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
-  .pill-gold { background: rgba(251, 191, 36, 0.16); color: var(--gold); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9.5px; }
+  .pill-ok { background: var(--green-soft); color: var(--green); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9px; }
+  .pill-warn { background: var(--red-soft); color: var(--red); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9px; }
+  .pill-info { background: var(--accent-soft); color: var(--accent); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9px; }
+  .pill-gold { background: rgba(251, 191, 36, 0.16); color: var(--gold); padding: 1px 5px; border-radius: 4px; font-weight: 700; font-size: 9px; }
 
   .kv { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
   .bar-row { margin: 4px 0; }
@@ -1046,9 +1104,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .bar-bg { width: 100%; height: 5px; background: rgba(255,255,255,0.06); border-radius: 999px; overflow: hidden; margin-top: 2px; }
   .bar-fill { height: 100%; background: var(--green); border-radius: 999px; transition: width 0.3s ease; }
 
-  table { width: 100%; border-collapse: collapse; font-size: 10px; }
-  th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; font-size: 9px; text-transform: uppercase; }
-  td { padding: 2.5px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+  table { width: 100%; border-collapse: collapse; font-size: 9.8px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding-bottom: 2px; font-size: 8.8px; text-transform: uppercase; }
+  td { padding: 2.5px 2px 2.5px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
   tr.clickable:hover { background: var(--accent-soft); cursor: pointer; }
 
   .fp-row { display: grid; grid-template-columns: 48px 1fr 1fr 42px; align-items: center; gap: 4px; font-size: 9px; margin-bottom: 2px; }
@@ -1103,7 +1161,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <div class="topbar">
   <div class="brand-wrap">
-    <div class="brand"><span class="brand-dot" id="live-dot"></span>QUANT DESK PRO</div>
+    <div class="brand"><span class="brand-dot" id="live-dot"></span>QUANT DESK v3</div>
     <span id="top-ticker" class="ticker-badge">BTC/USD</span>
     <span id="top-price" class="price-box pos">0.00 $</span>
   </div>
@@ -1116,11 +1174,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </div>
 
 <div class="session-bar">
-  <span style="font-weight:700;color:var(--accent);">24/5 SESSION-TIMELINE (MEZ):</span>
+  <span style="font-weight:700;color:var(--accent);">QUANT v3 • 24/5 TIMELINE (MEZ):</span>
   <div class="timeline-track" id="session-track">
     <div class="sess-seg" id="seg-asia" style="width:33.33%">02:00 ASIEN OVERNIGHT</div>
     <div class="sess-seg" id="seg-eu" style="width:22.92%">10:00 EUROPA / PRE</div>
-    <div class="sess-seg" id="seg-us" style="width:27.08%">15:30 US-HAUPTBÖRSE</div>
+    <div class="sess-seg" id="seg-us" style="width:27.08%">15:30 US-OPEN (V3 EXEC)</div>
     <div class="sess-seg" id="seg-after" style="width:16.67%">22:00 AFTER-HOURS</div>
     <div class="sess-needle" id="sess-needle" style="left:0%"></div>
   </div>
@@ -1132,7 +1190,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <div class="workspace">
   <div class="main-area">
     <div class="panel">
-      <div class="p-head"><span>1) SIGNAL & STRUKTUR</span><span class="p-tag" id="p1-badge">PRO SCAN</span></div>
+      <div class="p-head"><span>1) QUANT v3 SIGNAL & STRUKTUR</span><span class="p-tag" id="p1-badge">V3 SCAN</span></div>
       <div class="p-body" id="panel-1"></div>
     </div>
 
@@ -1157,7 +1215,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="panel">
-      <div class="p-head"><span>4) POSITIONEN & TÖPFE</span><span class="p-tag" id="p4-sl">ATR-SL</span></div>
+      <div class="p-head"><span>4) POSITIONEN & HEBEL</span><span class="p-tag" id="p4-sl">1.5x MAX</span></div>
       <div class="p-body" id="panel-4"></div>
     </div>
 
@@ -1179,7 +1237,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="bottom-area">
     <div class="panel">
-      <div class="p-head"><span>8) 7-MÄRKTE-MATRIX</span><span class="p-tag">KLICK = FOKUS</span></div>
+      <div class="p-head"><span>8) 17-MÄRKTE QUANT-v3 RADAR</span><span class="p-tag" id="p8-cnt">21 SLOTS</span></div>
       <div class="p-body" id="panel-8"></div>
     </div>
 
@@ -1194,7 +1252,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
 
     <div class="panel">
-      <div class="p-head"><span>11) MAKRO & SESSION</span><span class="p-tag" id="p11-bias">AKTIV</span></div>
+      <div class="p-head"><span>11) MAKRO & MARGIN</span><span class="p-tag" id="p11-bias">AKTIV</span></div>
       <div class="p-body" id="panel-11"></div>
     </div>
 
@@ -1295,11 +1353,11 @@ async function fetchLiveTick() {
 }
 
 function fmt(n, d=2) {
-  return Number(n).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
+  return Number(n || 0).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
 }
 
 function fmtQty(q) {
-  return Number(q).toFixed(5).replace(/\.?0+$/, '');
+  return Number(q || 0).toFixed(5).replace(/\.?0+$/, '');
 }
 
 function updateSessionTimeline() {
@@ -1320,7 +1378,7 @@ function updateSessionTimeline() {
   } else if (minsSince02 < 810) {
     document.getElementById('seg-eu').classList.add('active');
     nextTargetMins = 810;
-    nextLabel = '15:30 US-Hauptbörse';
+    nextLabel = '15:30 US-Open';
   } else if (minsSince02 < 1200) {
     document.getElementById('seg-us').classList.add('active');
     nextTargetMins = 1200;
@@ -1362,11 +1420,18 @@ function renderKpis() {
   const pnlCls = DATA.gesamt_pnl >= 0 ? 'pos' : 'neg';
   const sign = DATA.gesamt_pnl >= 0 ? '+' : '';
   const brokerCnt = (DATA.broker_positionen || []).length;
+  const marginGen = Number(DATA.margin_genutzt || 0);
+  const cashLbl = marginGen > 0 ? 'Margin genutzt' : 'Freies Cash';
+  const cashVal = marginGen > 0 ? `-${fmt(marginGen)} $` : `${fmt(DATA.gesamt_cash)} $`;
+  const cashCls = marginGen > 0 ? 'gld' : 'acc';
+  const aktHebel = Number(DATA.aktueller_hebel || 0).toFixed(2);
+  const maxHebel = Number(DATA.max_overnight_hebel || 1.5).toFixed(1);
+
   document.getElementById('kpi-strip').innerHTML = `
-    <div class="kpi-card"><span class="kpi-lbl">90K Portfolio</span><span class="kpi-val">${fmt(DATA.gesamt_wert)} $</span></div>
+    <div class="kpi-card"><span class="kpi-lbl">Quant v3 Equity</span><span class="kpi-val">${fmt(DATA.gesamt_wert)} $</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Gesamt PnL</span><span class="kpi-val ${pnlCls}">${sign}${fmt(DATA.gesamt_pnl)} $ (${sign}${fmt(DATA.gesamt_pct)}%)</span></div>
-    <div class="kpi-card"><span class="kpi-lbl">Freies Cash</span><span class="kpi-val acc">${fmt(DATA.gesamt_cash)} $</span></div>
-    <div class="kpi-card"><span class="kpi-lbl">Töpfe / Broker</span><span class="kpi-val gld">${DATA.aktive_pos_gesamt}/21 • Live: ${brokerCnt}</span></div>
+    <div class="kpi-card"><span class="kpi-lbl">${cashLbl}</span><span class="kpi-val ${cashCls}">${cashVal}</span></div>
+    <div class="kpi-card"><span class="kpi-lbl">Hebel / Pos (17M)</span><span class="kpi-val gld">${aktHebel}x/${maxHebel}x • ${DATA.aktive_pos_gesamt}/${DATA.max_offene_pos || 8} (Live: ${brokerCnt})</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Trefferquote</span><span class="kpi-val pos">${DATA.win_rate} %</span></div>
   `;
 }
@@ -1381,6 +1446,7 @@ function renderTabs() {
 }
 
 function selectAsset(sym) {
+  if (!DATA.maerkte[sym]) return;
   activeSym = sym;
   hoverIdx = -1;
   renderAll();
@@ -1426,8 +1492,7 @@ function renderChart(m) {
 
   let minP = Math.min(...candles.map(c => c.l), m.kurs);
   let maxP = Math.max(...candles.map(c => c.h), m.kurs);
-  if (m.min_sl && m.min_sl >= minP * 0.94) minP = Math.min(minP, m.min_sl);
-  if (m.tp_target && m.tp_target <= maxP * 1.06) maxP = Math.max(maxP, m.tp_target);
+  if (m.min_sl && m.min_sl >= minP * 0.90) minP = Math.min(minP, m.min_sl);
   const rangeP = (maxP - minP) || (m.kurs * 0.002);
   minP -= rangeP * 0.07;
   maxP += rangeP * 0.07;
@@ -1451,9 +1516,8 @@ function renderChart(m) {
     {p: m.poc, col: t.gold, lbl: 'POC'},
     {p: m.val, col: t.green, lbl: 'VAL'},
   ];
-  if (m.avg_entry) levels.push({p: m.avg_entry, col: t.accent, lbl: 'ENTRY'});
-  if (m.tp_target) levels.push({p: m.tp_target, col: t.green, lbl: 'TP +2%'});
-  if (m.min_sl) levels.push({p: m.min_sl, col: t.red, lbl: m.be_safe ? 'BE-STOP' : `ATR-SL ${m.dyn_sl_pct}%`});
+  if (m.avg_entry) levels.push({p: m.avg_entry, col: t.accent, lbl: 'V3 ENTRY'});
+  if (m.min_sl) levels.push({p: m.min_sl, col: t.red, lbl: `CAT-SL -${m.q2_cat_sl_pct ?? 6}%`});
 
   levels.forEach(lv => {
     if (lv.p < minP || lv.p > maxP) return;
@@ -1595,21 +1659,24 @@ function renderAll() {
   lastPriceMap[activeSym] = m.kurs;
 
   document.getElementById('p2-title').textContent = `2) CHART • ${m.symbol} • LIVE KERZEN & SIGNALE`;
-  document.getElementById('stand-info').textContent = `Tick #${tickCount}: ${DATA.stand} • Cloud: ${DATA.cloud_stand} • ${DATA.sync_status}`;
+  document.getElementById('stand-info').textContent = `${DATA.engine || 'Quant v3'} • Tick #${tickCount}: ${DATA.stand} • Cloud: ${DATA.cloud_stand}`;
 
   const pocDiff = ((m.kurs - m.poc) / m.poc) * 100;
-  const badgeCls = m.vp_ok && m.makro_ok && m.spread_ok ? 'pill-ok' : 'pill-info';
   const rsi2Val = m.q2_rsi2 ?? 50;
+  const sma200d = m.q2_sma200_d ?? m.kurs;
+  const over200 = m.kurs > sma200d;
   const dist20dVal = m.q2_dist_high20_pct ?? 0;
   const tage26Val = m.q2_tage_bis_26 ?? 0;
   const catSlVal = m.q2_cat_sl_pct ?? 6;
-  const rsi2Cls = rsi2Val < 20 ? 'pos' : (rsi2Val < 35 ? 'gld' : 'acc');
+  const badgeCls = m.aktive_pos > 0 ? 'pill-ok' : (over200 ? 'pill-info' : 'pill-warn');
+  const rsi2Cls = rsi2Val < 15 ? 'pos' : (rsi2Val < 30 ? 'gld' : 'acc');
   const brkCls = dist20dVal >= 0 ? 'pos' : 'mut';
+
+  document.getElementById('p1-badge').textContent = over200 ? '> SMA200' : '< SMA200';
   document.getElementById('panel-1').innerHTML = `
-    <div class="kv"><span class="mut">STATUS</span><span class="${badgeCls}">${m.signal_status}</span></div>
-    <div class="kv"><span class="mut">D1-TREND (EMA21)</span><span class="${m.daily_trend_ok ? 'pos' : 'neg'}" style="font-weight:700">${m.daily_trend_ok ? 'BULL ▲' : 'BEAR ▼'} (${fmt(m.daily_ema21)})</span></div>
-    <div class="kv"><span class="mut">4H-TREND (SMA100)</span><span class="${m.kurs > m.sma100 ? 'pos' : 'neg'}" style="font-weight:700">${m.kurs > m.sma100 ? 'BULL ▲' : 'BEAR ▼'} (${fmt(m.sma100)})</span></div>
-    <div class="kv"><span class="mut">QUANT v2 (RSI2 / 20d)</span><span class="${rsi2Cls}" style="font-weight:700">RSI2 ${rsi2Val} | 20d <span class="${brkCls}">${dist20dVal >= 0 ? '+' : ''}${fmt(dist20dVal, 1)}%</span></span></div>
+    <div class="kv"><span class="mut">V3-STATUS</span><span class="${badgeCls}">${m.signal_status}</span></div>
+    <div class="kv"><span class="mut">D1 SMA200 FILTER</span><span class="${over200 ? 'pos' : 'neg'}" style="font-weight:700">${over200 ? 'BULL ▲' : 'BEAR ▼'} (${fmt(sma200d)})</span></div>
+    <div class="kv"><span class="mut">RSI(2) / 20D-HIGH</span><span class="${rsi2Cls}" style="font-weight:700">RSI2 ${rsi2Val} | <span class="${brkCls}">${dist20dVal >= 0 ? '+' : ''}${fmt(dist20dVal, 1)}%</span></span></div>
     <div class="kv"><span class="mut">TOM_26 / CAT-STOP</span><span class="acc" style="font-weight:700">in ${tage26Val}d | SL -${fmt(catSlVal, 1)}%</span></div>
     <div class="mut" style="margin:3px 0 5px 0;font-size:10px;">${m.diagnose}</div>
     <div class="bar-row"><div class="bar-label"><span>Delta & Absorption</span><span class="acc" style="font-weight:700">${m.delta > 0 ? '+' : ''}${Math.round(m.delta)} | ${m.absorption_pct}%</span></div>
@@ -1633,14 +1700,30 @@ function renderAll() {
     </div>`;
   }).join('');
 
-  document.getElementById('p4-sl').textContent = `ATR-SL ${m.dyn_sl_pct}%`;
-  const bucketRows = m.buckets.map(b => {
-    if (b.status === 'INVESTIERT') {
-      const beTag = b.be_safe ? `<span class="pill-gold">BE</span> ` : '';
-      return `<tr><td>${b.name}</td><td>${beTag}<span class="pill-ok">LONG</span></td><td>SL ${fmt(b.sl)}</td><td class="${b.pnl >= 0 ? 'pos' : 'neg'}" style="font-weight:700">${b.pnl >= 0 ? '+' : ''}${fmt(b.pnl)} $</td></tr>`;
-    }
-    return `<tr><td>${b.name}</td><td class="mut">CASH</td><td>${fmt(b.cash)} $</td><td class="mut">0,00 $</td></tr>`;
-  }).join('');
+  const aktHebel = Number(DATA.aktueller_hebel || 0).toFixed(2);
+  const maxHebel = Number(DATA.max_overnight_hebel || 1.5).toFixed(1);
+  document.getElementById('p4-sl').textContent = `HEBEL ${aktHebel}x / ${maxHebel}x`;
+
+  const botPos = DATA.aktive_bot_positionen || [];
+  let botPosHtml = '';
+  if (botPos.length === 0) {
+    botPosHtml = `<div class="mut" style="font-size:9.5px;padding:3px 0;">0/${DATA.max_offene_pos || 8} Slots aktiv – bereit für 15:30 MEZ US-Open.</div>`;
+  } else {
+    botPosHtml = `<table>
+      <tr><th>Slot</th><th>Einst.</th><th>Cat-SL</th><th>G/V</th></tr>
+      ${botPos.map(p => {
+        const plCls = p.pnl >= 0 ? 'pos' : 'neg';
+        const plSign = p.pnl >= 0 ? '+' : '';
+        const clk = p.in_charts ? `class="clickable" onclick="selectAsset('${p.symbol}')"` : '';
+        return `<tr ${clk}>
+          <td style="font-weight:700;color:var(--text)">${p.symbol} <span class="mut" style="font-size:8.5px">${p.strategie.replace('_LONG','')}</span></td>
+          <td class="mut">${fmt(p.entry)}</td>
+          <td class="neg">${fmt(p.sl)}</td>
+          <td class="${plCls}" style="font-weight:700">${plSign}${fmt(p.pnl)} $ (${p.tage}d)</td>
+        </tr>`;
+      }).join('')}
+    </table>`;
+  }
 
   const brokerPos = DATA.broker_positionen || [];
   let brokerHtml = '';
@@ -1662,11 +1745,12 @@ function renderAll() {
     </table>`;
   }
 
+  const marginGen = Number(DATA.margin_genutzt || 0);
   document.getElementById('panel-4').innerHTML = `
-    <div class="kv"><span class="mut">MODUS</span><span class="pill-ok">ATR +50% TP +BE</span></div>
-    <div class="kv"><span class="mut">FREIES CASH</span><span class="acc" style="font-weight:700">${fmt(DATA.gesamt_cash)} $</span></div>
-    <div style="margin:4px 0 3px 0;color:var(--accent);font-weight:700;font-size:9.5px;">BOT-TÖPFE (${m.symbol}):</div>
-    <table><tr><th>Strategie</th><th>Status</th><th>SL / Cash</th><th>PnL</th></tr>${bucketRows}</table>
+    <div class="kv"><span class="mut">ENGINE</span><span class="pill-ok">QUANT v3 • 17M • ${maxHebel}x</span></div>
+    <div class="kv"><span class="mut">${marginGen > 0 ? 'MARGIN-KREDIT' : 'CASH-POOL'}</span><span class="${marginGen > 0 ? 'gld' : 'acc'}" style="font-weight:700">${marginGen > 0 ? fmt(marginGen) : fmt(DATA.gesamt_cash)} $</span></div>
+    <div style="margin:5px 0 3px 0;color:var(--accent);font-weight:700;font-size:9.5px;">AKTIVE V3-SLOTS (${botPos.length}/${DATA.max_offene_pos || 8}):</div>
+    ${botPosHtml}
     <div style="margin:8px 0 3px 0;display:flex;justify-content:space-between;align-items:center;">
       <span style="color:var(--gold);font-weight:700;font-size:9.5px;">ALPACA LIVE-POSITIONEN (${brokerPos.length})</span>
       <span class="mut" style="font-size:8.5px;">${DATA.broker_pos_quelle || 'Live'}</span>
@@ -1701,8 +1785,8 @@ function renderAll() {
   document.getElementById('panel-6').innerHTML = `
     <div class="gauges">
       ${gaugeSvg(DATA.win_rate, `${DATA.win_rate}%`, 'Trefferquote', t.green)}
-      ${gaugeSvg(DATA.auslastung_pct, `${DATA.auslastung_pct}%`, 'Auslastung', t.accent)}
-      ${gaugeSvg(m.treiber_score, `${m.treiber_score}%`, 'Setup-Score', t.gold)}
+      ${gaugeSvg(DATA.hebel_auslastung_pct ?? 0, `${aktHebel}x`, `Hebel / ${maxHebel}x`, t.accent)}
+      ${gaugeSvg(m.treiber_score, `${m.treiber_score}%`, 'Chart-Score', t.gold)}
     </div>
     <svg viewBox="0 0 280 78" style="width:100%;height:66px;margin-top:3px;background:var(--chart-bg);border:1px solid var(--border);border-radius:5px;">
       <defs>
@@ -1719,7 +1803,7 @@ function renderAll() {
   document.getElementById('p7-cnt').textContent = `${DATA.journal.length} TRADES`;
   if (DATA.journal.length === 0) {
     document.getElementById('panel-7').innerHTML = `
-      <div class="mut" style="padding:6px 0;">Noch keine abgeschlossenen Trades im Journal. Sobald der Bot einen Trade schließt oder ab <b>+2,0 %</b> einen 50-%-Teilgewinn mitnimmt, erscheint er hier live.</div>
+      <div class="mut" style="padding:6px 0;">Noch keine abgeschlossenen Trades im Journal. Sobald Quant v3 eine Position per Signal-Exit, Zeitlimit oder Cat-Stop schließt, erscheint sie hier live.</div>
     `;
   } else {
     document.getElementById('panel-7').innerHTML = `
@@ -1740,45 +1824,31 @@ function renderAll() {
     `;
   }
 
-  document.getElementById('panel-8').innerHTML = `
-    <table>
-      <tr><th>Markt</th><th>Kurs</th><th>D1/POC</th><th>Q2-Sig</th><th>Pos</th></tr>
-      ${SYMBOLS.map(s => {
-        const it = DATA.maerkte[s];
-        const isAct = s === activeSym;
-        const okAll = it.daily_trend_ok && (it.kurs > it.poc);
-        const r2 = it.q2_rsi2 ?? 50;
-        const d20 = it.q2_dist_high20_pct ?? 0;
-        const t26 = it.q2_tage_bis_26 ?? 0;
-        const sma200d = it.q2_sma200_d ?? it.kurs;
-        const trOk = it.q2_trend_d_ok ?? true;
-        let q2Label = `RSI2 ${r2}`;
-        let q2Cls = 'mut';
-        if (t26 === 0 && (s === 'BTC/USD' || s === 'ETH/USD')) {
-          q2Label = 'TOM!';
-          q2Cls = 'pos';
-        } else if (r2 < 20 && it.kurs > sma200d) {
-          q2Label = 'RSI<20!';
-          q2Cls = 'pos';
-        } else if (d20 >= 0 && trOk) {
-          q2Label = 'BRK20!';
-          q2Cls = 'pos';
-        } else if (s === 'GLD' || s === 'SLV') {
-          q2Label = `${d20 >= 0 ? '+' : ''}${fmt(d20, 1)}%`;
-          q2Cls = trOk ? 'acc' : 'mut';
-        } else if (r2 < 35) {
-          q2Cls = 'gld';
-        }
-        return `<tr class="clickable" style="${isAct ? 'background:var(--accent-soft)' : ''}" onclick="selectAsset('${s}')">
-          <td style="font-weight:700;color:${isAct ? 'var(--accent)' : 'var(--text)'}">${s}</td>
-          <td>${fmt(it.kurs)}</td>
-          <td class="${okAll ? 'pos' : 'neg'}">${okAll ? 'OK ▲' : 'WAIT'}</td>
-          <td class="${q2Cls}" style="font-weight:700">${q2Label}</td>
-          <td class="acc" style="font-weight:600">${it.aktive_pos}</td>
-        </tr>`;
-      }).join('')}
-    </table>
-  `;
+  const radar = DATA.v3_radar || [];
+  const sigCnt = radar.filter(r => r.badge === 'SIGNAL!').length;
+  document.getElementById('p8-cnt').textContent = `${sigCnt} SIGNALE • ${radar.length} SLOTS`;
+  if (radar.length > 0) {
+    document.getElementById('panel-8').innerHTML = `
+      <table>
+        <tr><th>Markt / Engine</th><th>Status</th><th>Abgeschlossene D1-Diagnose</th></tr>
+        ${radar.map(r => {
+          const isAct = r.symbol === activeSym;
+          const clk = r.in_charts ? `class="clickable" onclick="selectAsset('${r.symbol}')"` : '';
+          const bg = isAct ? 'background:var(--accent-soft)' : (r.badge === 'SIGNAL!' ? 'background:rgba(251,191,36,0.08)' : '');
+          const stratShort = r.strategie.replace('_LONG', '');
+          return `<tr ${clk} style="${bg}" title="${r.full_info}">
+            <td style="font-weight:700;color:${r.in_charts ? 'var(--accent)' : 'var(--text)'};white-space:nowrap">${r.symbol} <span class="mut" style="font-size:8.5px">${stratShort}</span></td>
+            <td><span class="${r.cls}">${r.badge}</span></td>
+            <td class="mut" style="font-size:9px">${r.info}</td>
+          </tr>`;
+        }).join('')}
+      </table>
+    `;
+  } else {
+    document.getElementById('panel-8').innerHTML = `
+      <div class="mut" style="padding:6px 0;">Starte einmal <b>python alpaca_trader.py</b>, um den 17-Märkte-Radar in <code>bot_telemetry.json</code> zu füllen.</div>
+    `;
+  }
 
   document.getElementById('p9-score').textContent = `${m.treiber_score}/100`;
   document.getElementById('panel-9').innerHTML = `
@@ -1791,12 +1861,12 @@ function renderAll() {
       </div>
     </div>
     <table>
-      <tr><th>1H</th><th>4H</th><th>24H</th><th>ATR-SL</th></tr>
+      <tr><th>1H</th><th>4H</th><th>24H</th><th>Cat-SL</th></tr>
       <tr>
         <td class="${m.chg_1h>=0?'pos':'neg'}">${m.chg_1h}%</td>
         <td class="${m.chg_4h>=0?'pos':'neg'}">${m.chg_4h}%</td>
         <td class="${m.chg_24h>=0?'pos':'neg'}">${m.chg_24h}%</td>
-        <td class="gld" style="font-weight:700">${m.dyn_sl_pct}%</td>
+        <td class="gld" style="font-weight:700">-${m.q2_cat_sl_pct ?? 6}%</td>
       </tr>
     </table>
   `;
@@ -1811,12 +1881,12 @@ function renderAll() {
     </table>
   `;
 
-  document.getElementById('p11-bias').textContent = DATA.session_24_5_aktiv ? '24/5 AKTIV' : 'WOCHENENDE';
+  document.getElementById('p11-bias').textContent = DATA.us_hauptboerse ? 'US OPEN' : (DATA.session_24_5_aktiv ? 'WARTET 15:30' : 'WOCHENENDE');
   document.getElementById('panel-11').innerHTML = `
     <div class="kv"><span class="mut">SESSION</span><span class="acc" style="font-weight:700">${DATA.session_name}</span></div>
     <div class="kv"><span class="mut">DXY / SMA50</span><span style="font-weight:700">${DATA.dxy.kurs} / ${DATA.dxy.sma50}</span></div>
-    <div class="kv"><span class="mut">GOLD / SILBER</span><span class="${DATA.dxy.makro_ok && DATA.session_24_5_aktiv ? 'pos' : 'neg'}" style="font-weight:700">${DATA.dxy.makro_ok && DATA.session_24_5_aktiv ? '24/5 AKTIV' : 'PAUSIERT'}</span></div>
-    <div class="kv"><span class="mut">TECH / KRYPTO</span><span class="pos" style="font-weight:700">24/5 • 24/7</span></div>
+    <div class="kv"><span class="mut">REG-T BP</span><span class="pos" style="font-weight:700">${fmt(DATA.broker_regt_bp || 0, 0)} $</span></div>
+    <div class="kv"><span class="mut">HEBEL-LIMIT</span><span class="gld" style="font-weight:700">${aktHebel}x / ${maxHebel}x (Krypto 1x)</span></div>
   `;
 
   document.getElementById('panel-12').innerHTML = DATA.ereignisse.map(e => {
@@ -1853,7 +1923,7 @@ mainCanvas.addEventListener('mouseleave', () => {
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'F1') { e.preventDefault(); alert('QUANT DESK PRO Shortcuts:\nF2: EMA 9/21 ein/aus\nF3: Nächster Markt\nF4: Zeitrahmen (15M / 1H / 4H)\nF7: Farb-Theme wechseln\nF9: Live-Stream (3s) pausieren/fortsetzen'); }
+  if (e.key === 'F1') { e.preventDefault(); alert('QUANT DESK v3 Shortcuts:\nF2: EMA 9/21 ein/aus\nF3: Nächster Chart-Markt\nF4: Zeitrahmen (15M / 1H / 4H)\nF7: Farb-Theme wechseln\nF9: Live-Stream (3s) pausieren/fortsetzen'); }
   if (e.key === 'F2') { e.preventDefault(); showEmas = !showEmas; renderChart(DATA.maerkte[activeSym]); }
   if (e.key === 'F3') { e.preventDefault(); const idx = (SYMBOLS.indexOf(activeSym) + 1) % SYMBOLS.length; selectAsset(SYMBOLS[idx]); }
   if (e.key === 'F4') { e.preventDefault(); const order = ['15m', '1h', '4h']; setTf(order[(order.indexOf(activeTf) + 1) % order.length]); }
@@ -1901,7 +1971,7 @@ class LiveTerminalHandler(BaseHTTPRequestHandler):
 
 def starte_live_server():
     url = f"http://{HOST}:{PORT}"
-    print(f"QUANT DESK PRO Live-Server startet auf {url} (12 Panels + Session-Timeline + Alpaca Live-Positionen)...")
+    print(f"QUANT DESK v3 Live-Server startet auf {url} (17-Märkte-Radar + 1,5x Hebel + Alpaca Live-Positionen)...")
     server = ThreadingHTTPServer((HOST, PORT), LiveTerminalHandler)
     threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
