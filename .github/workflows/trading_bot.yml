@@ -31,18 +31,17 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python alpaca_trader.py
 
-
       - name: Sync Bot State
-          run: |
-            git config user.name "quant-bot"
-            git config user.email "bot@users.noreply.github.com"
-            for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json; do
-              if [ -f "$f" ]; then
-                git add "$f"
-              fi
-            done
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: sync quant v8 state"
-              git pull --rebase -X theirs
-              git push
+        run: |
+          git config user.name "quant-bot"
+          git config user.email "bot@users.noreply.github.com"
+          for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json; do
+            if [ -f "$f" ]; then
+              git add "$f"
             fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync quant v8 state"
+            git pull --rebase -X theirs
+            git push
+          fi
