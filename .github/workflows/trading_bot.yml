@@ -24,7 +24,7 @@ jobs:
       - name: Pakete installieren
         run: pip install pandas yfinance python-dotenv backtesting
 
-- name: Run Quant v8 Bot
+      - name: Run Quant v8 Bot
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
