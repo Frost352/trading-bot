@@ -21,6 +21,12 @@ from live_signals import (
 from strategies.price_action_vp import berechne_footprint_und_waende, generiere_pa_vp_signale
 from strategies.sma_crossover import sma
 
+try:
+    from satellite_orb import run_orb_satellite
+except Exception as e:
+    run_orb_satellite = None
+    print(f"Hinweis: satellite_orb.py konnte nicht geladen werden ({e})")
+
 load_dotenv()
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 ALPACA_KEY = os.getenv("ALPACA_API_KEY")
@@ -35,7 +41,8 @@ JOURNAL_DATEI = "alpaca_journal.csv"
 TELEMETRIE_DATEI = "bot_telemetry.json"
 
 STARTKAPITAL = 100_000.0
-MAX_OVERNIGHT_LEVERAGE = LIVE_LEVERAGE   # 1.0x (aus live_signals.py / quant_core.py)
+V8_KAPITAL_ANTEIL = 0.80
+MAX_OVERNIGHT_LEVERAGE = LIVE_LEVERAGE# 80 % Quant-v8-Kern | 20 % ORB15-Intraday-SatellitMAX_OVERNIGHT_LEVERAGE = LIVE_LEVERAGE   # 1.0x (aus live_signals.py / quant_core.py)
 BASIS_TAGES_VOLA = 0.006
 BASIS_MAX_POS = 0.20
 MAX_OFFENE_POS = 8
@@ -111,6 +118,31 @@ def alpaca_request(url: str, method: str = "GET", payload: dict | None = None) -
     except urllib.error.HTTPError as e:
         fehler_text = e.read().decode("utf-8", errors="ignore")
         raise RuntimeError(f"Alpaca API Fehler ({e.code}): {fehler_text}") from e
+
+
+def hole_aktive_orb_symbole(ny_date) -> set[str]:
+    """Liest alle Symbole mit heutigen ORB15-Satelliten-Orders/Positionen direkt von Alpaca."""
+    prefix = f"ORB15_{ny_date.strftime('%Y%m%d')}"
+    after_iso = f"{ny_date.strftime('%Y-%m-%d')}T00:00:00Z"
+    try:
+        orders = alpaca_request(f"{TRADING_URL}/orders?status=all&after={after_iso}&limit=200")
+        if not isinstance(orders, list):
+            return set()
+        aktiv = set()
+        for o in orders:
+            cid = o.get("client_order_id") or ""
+            if not cid.startswith(prefix):
+                continue
+            status = o.get("status") or ""
+            filled = float(o.get("filled_qty") or 0.0)
+            if status in ("new", "accepted", "held", "pending_new", "partially_filled") or filled > 0:
+                sym = o.get("symbol", "")
+                if sym:
+                    aktiv.add(sym)
+        return aktiv
+    except Exception as e:
+        print(f"Hinweis ORB15-Schutz: {e}")
+        return set()
 
 
 def hole_bid_ask(symbol: str) -> tuple[float, float]:
@@ -372,6 +404,18 @@ clock = alpaca_request(f"{TRADING_URL}/clock")
 us_hauptboerse = bool(clock.get("is_open", False))
 session_24_5_aktiv, session_name = aktuelle_us_session()
 
+jetzt_de = datetime.now(ZoneInfo("Europe/Berlin"))
+jetzt_ny = datetime.now(ZoneInfo("America/New_York"))
+heute_de_str = jetzt_de.strftime("%Y-%m-%d")
+heute_ny_date = jetzt_ny.date()
+heute_ny_str = heute_ny_date.strftime("%Y-%m-%d")
+heute_utc_date = datetime.now(ZoneInfo("UTC")).date()
+heute_utc_str = heute_utc_date.strftime("%Y-%m-%d")
+dom_heute = jetzt_de.day
+
+# Heute vom ORB15-Satelliten verwaltete Symbole auslesen (werden von v8 strikt in Ruhe gelassen)
+orb_geschuetzt = hole_aktive_orb_symbole(heute_ny_date)
+
 broker_cash = float(broker_account.get("cash", 0.0))
 broker_equity = float(broker_account.get("equity", 0.0))
 broker_regt_bp = float(broker_account.get("regt_buying_power", broker_account.get("buying_power", broker_cash)))
@@ -383,6 +427,11 @@ broker_positionen = {
     p["symbol"]: float(p.get("qty", 0.0))
     for p in broker_pos_liste
     if float(p.get("qty", 0.0)) > 1e-6
+}
+alle_broker_symbole = {
+    p["symbol"]
+    for p in broker_pos_liste
+    if abs(float(p.get("qty", 0.0))) > 1e-6
 }
 broker_positionen_by_sym = {
     p["symbol"]: p
@@ -411,15 +460,6 @@ broker_positionen_details = [
     }
     for p in broker_pos_liste
 ]
-
-jetzt_de = datetime.now(ZoneInfo("Europe/Berlin"))
-jetzt_ny = datetime.now(ZoneInfo("America/New_York"))
-heute_de_str = jetzt_de.strftime("%Y-%m-%d")
-heute_ny_date = jetzt_ny.date()
-heute_ny_str = heute_ny_date.strftime("%Y-%m-%d")
-heute_utc_date = datetime.now(ZoneInfo("UTC")).date()
-heute_utc_str = heute_utc_date.strftime("%Y-%m-%d")
-dom_heute = jetzt_de.day
 
 # 2. DXY laden
 dxy_raw = yf.Ticker("DX-Y.NYB").history(period="120d", interval="1d")["Close"].dropna()
@@ -524,9 +564,11 @@ for key in ALLE_SLOT_KEYS:
     sym, strat_typ = key.split(" | ")
     signale_map[key] = berechne_v3_signal(daily_closed_map[sym], strat_typ, dom_heute)
 
-# 5B. Broker-Positionen & Cash-Stand direkt mit Alpaca abgleichen
+# 5B. Broker-Positionen direkt mit Alpaca abgleichen (ORB15-Symbole strikt aussparen!)
 for sym, cfg in QUANT_V3_MARKETS.items():
     broker_key = sym.replace("/", "")
+    if sym in orb_geschuetzt or broker_key in orb_geschuetzt:
+        continue
     b_pos = broker_positionen_by_sym.get(broker_key)
     sym_slots = [f"{sym} | {st}" for st in cfg["strats"]]
     offene_slots_sym = [k for k in sym_slots if konto["buckets"][k].get("position") is not None]
@@ -556,7 +598,6 @@ for sym, cfg in QUANT_V3_MARKETS.items():
             }
             print(f"Broker-Sync: Bestehende Alpaca-Position {broker_key} ({qty_b} @ {entry_b:.2f} $) in [{ziel_slot}] übernommen.")
         else:
-            # Falls auf Alpaca teilverkauft wurde, Stückzahl & Einsatz im aktiven Slot exakt angleichen
             akt_slot = offene_slots_sym[0]
             pos_lokal = konto["buckets"][akt_slot]["position"]
             if abs(float(pos_lokal["units"]) - qty_b) > 1e-5:
@@ -564,15 +605,14 @@ for sym, cfg in QUANT_V3_MARKETS.items():
                 pos_lokal["entry_price"] = round(entry_b, 2)
                 pos_lokal["investiert_usd"] = inv_b
 
-# Cash-Pool exakt auf das reale Alpaca-Cash synchronisieren
-if abs(float(konto.get("cash_pool", 0.0)) - broker_cash) > 1.0:
-    konto["cash_pool"] = round(broker_cash, 2)
 # 5C. Externe Schließungen auf Alpaca synchronisieren
 for key, bucket in konto["buckets"].items():
     if bucket.get("position") is None:
         continue
     sym = key.split(" | ")[0]
     broker_key = sym.replace("/", "")
+    if sym in orb_geschuetzt or broker_key in orb_geschuetzt:
+        continue
     broker_qty = broker_positionen.get(broker_key, 0.0)
     pos = bucket["position"]
     if float(pos["units"]) > 1e-6 and broker_qty <= 1e-6:
@@ -600,6 +640,17 @@ for key, bucket in konto["buckets"].items():
             f"**[ALPACA SYNC | {key}]**\n"
             f"• Extern geschlossen erkannt ({exit_kurs:.2f} $) | Ergebnis: **{gewinn_usd:+.2f} $ ({gewinn_pct:+.2f} %)**"
         )
+
+# 5D. Cash-Pool über reale Alpaca-Equity abgleichen (verhindert falschen DD/Kill-Switch bei aktiven ORB15-Trades!)
+gross_exp_sync = sum(
+    float(b["position"]["units"]) * live_kurse[k.split(" | ")[0]]
+    for k, b in konto["buckets"].items()
+    if b.get("position") is not None
+)
+if broker_equity > 0:
+    soll_cash_pool = round(broker_equity - gross_exp_sync, 2)
+    if abs(float(konto.get("cash_pool", 0.0)) - soll_cash_pool) > 1.0:
+        konto["cash_pool"] = soll_cash_pool
 
 # 6. Tages-Check-Flags (US nach NY-Datum, Krypto strikt nach UTC-Datum)
 us_daily_check_faellig = us_hauptboerse and (konto.get("letzter_check_us") != heute_ny_str)
@@ -657,6 +708,7 @@ for key, bucket in konto["buckets"].items():
 
         konto["cash_pool"] = round(float(konto["cash_pool"]) + erloes, 2)
         broker_positionen.pop(sym.replace("/", ""), None)
+        alle_broker_symbole.discard(sym.replace("/", ""))
         broker_regt_bp += erloes
         broker_non_margin_bp += erloes
         bucket["position"] = None
@@ -686,20 +738,21 @@ gross_exp = sum(
     for k, b in konto["buckets"].items()
     if b.get("position") is not None
 )
-portfolio_equity = float(konto["cash_pool"]) + gross_exp
+portfolio_equity = broker_equity if broker_equity > 0 else (float(konto["cash_pool"]) + gross_exp)
+v8_basis_equity = portfolio_equity * V8_KAPITAL_ANTEIL
 konto["peak_equity"] = max(float(konto.get("peak_equity", STARTKAPITAL)), portfolio_equity)
 curr_dd = (portfolio_equity - konto["peak_equity"]) / max(1.0, konto["peak_equity"])
 dd_faktor = 0.5 if curr_dd <= -0.10 else 1.0
 kill = pruefe_kill_switch(konto, curr_dd, meldungen)
 
-# 9. Neue Einstiege (mit doppelter Idempotenz: Broker-Positionen + client_order_id!)
+# 9. Neue Einstiege (mit doppelter Idempotenz + ORB15-Schutz + 80 %-Kern-Reserve)
 offene_keys = [k for k, b in konto["buckets"].items() if b.get("position") is not None]
 offene_symbole = {k.split(" | ")[0] for k in offene_keys}
 
 kandidaten = []
 for key in ALLE_SLOT_KEYS:
     sym, strat_typ = key.split(" | ")
-    if key in offene_keys or sym in offene_symbole:
+    if key in offene_keys or sym in offene_symbole or sym in orb_geschuetzt:
         continue
     cfg = QUANT_V3_MARKETS[sym]
     daily_faellig = crypto_daily_check_faellig if cfg["is_crypto"] else us_daily_check_faellig
@@ -717,9 +770,15 @@ for _, key, sig in kandidaten:
     sym, strat_typ = key.split(" | ")
     broker_key = sym.replace("/", "")
 
-    # HARTE DOPPELKAUF-SPERRE: Niemals kaufen, wenn Symbol bei Alpaca schon existiert oder eine Buy-Order offen ist!
-    if sym in offene_symbole or broker_key in broker_positionen or broker_key in offene_buy_symbole:
-        print(f"Schutz-Sperre [{key}]: {broker_key} bereits bei Alpaca aktiv – Einstieg übersprungen.")
+    # HARTE DOPPELKAUF- & ORB15-SPERRE (inkl. aktiver Short-Positionen!)
+    if (
+        sym in offene_symbole
+        or sym in orb_geschuetzt
+        or broker_key in orb_geschuetzt
+        or broker_key in alle_broker_symbole
+        or broker_key in offene_buy_symbole
+    ):
+        print(f"Schutz-Sperre [{key}]: {broker_key} bereits bei Alpaca/ORB15 aktiv – Einstieg übersprungen.")
         continue
 
     cfg = QUANT_V3_MARKETS[sym]
@@ -733,27 +792,26 @@ for _, key, sig in kandidaten:
     cluster_cap = BASIS_CLUSTER_CAPS[cluster] * lev_mult
 
     poe_gewicht = min(max_pos, max(0.04, ziel_vola / sig["vol20"])) * dd_faktor
-    ziel_budget = portfolio_equity * poe_gewicht
+    ziel_budget = v8_basis_equity * poe_gewicht
 
     cluster_belegt = sum(
         float(b["position"]["units"]) * live_kurse[k.split(" | ")[0]]
         for k, b in konto["buckets"].items()
         if b.get("position") is not None and QUANT_V3_MARKETS[k.split(" | ")[0]]["cluster"] == cluster
     )
-    cluster_frei = max(0.0, (portfolio_equity * cluster_cap) - cluster_belegt)
+    cluster_frei = max(0.0, (v8_basis_equity * cluster_cap) - cluster_belegt)
 
+    max_gross_erlaubt = v8_basis_equity * MAX_OVERNIGHT_LEVERAGE * 0.99
+    hebel_frei = max(0.0, max_gross_erlaubt - gross_exp)
     if is_crypto:
-        kaufkraft_frei = max(0.0, min(float(konto["cash_pool"]), broker_non_margin_bp) * 0.99)
+        kaufkraft_frei = max(0.0, min(hebel_frei, broker_non_margin_bp * 0.99))
     else:
-        max_gross_erlaubt = portfolio_equity * MAX_OVERNIGHT_LEVERAGE * 0.99
-        hebel_frei = max(0.0, max_gross_erlaubt - gross_exp)
         kaufkraft_frei = min(hebel_frei, max(0.0, broker_regt_bp * 0.95))
 
     budget = min(ziel_budget, cluster_frei, kaufkraft_frei)
     if budget < 250.0:
         continue
 
-    # Eindeutige Tages-Order-ID pro Slot (Alpaca lehnt Duplikate am selben Tag automatisch ab!)
     datum_tag = heute_utc_str if is_crypto else heute_ny_str
     cid = f"qv8-{broker_key}-{strat_typ[:4]}-{datum_tag}"[:48]
 
@@ -781,6 +839,7 @@ for _, key, sig in kandidaten:
     konto["cash_pool"] = round(float(konto["cash_pool"]) - investiert, 2)
     gross_exp += investiert
     broker_positionen[broker_key] = float(anteile)
+    alle_broker_symbole.add(broker_key)
     broker_regt_bp = max(0.0, broker_regt_bp - investiert)
     broker_non_margin_bp = max(0.0, broker_non_margin_bp - investiert)
 
@@ -820,19 +879,19 @@ for key, bucket in konto["buckets"].items():
         investiert_wert += float(bucket["position"]["units"]) * live_kurse[sym]
 
 gesamt_cash = round(float(konto["cash_pool"]), 2)
-gesamt_wert = round(gesamt_cash + investiert_wert, 2)
+gesamt_wert = round(broker_equity if broker_equity > 0 else (gesamt_cash + investiert_wert), 2)
 start_kap = float(konto.get("startkapital", STARTKAPITAL))
 gesamt_pnl = round(gesamt_wert - start_kap, 2)
 gesamt_pct = (gesamt_pnl / start_kap) * 100.0 if start_kap > 0 else 0.0
 akt_hebel = investiert_wert / max(1.0, gesamt_wert)
-margin_genutzt = round(max(0.0, -gesamt_cash), 2)
+margin_genutzt = round(max(0.0, -broker_cash), 2)
 
 abend_zeitfenster = (jetzt_de.hour == 22 and jetzt_de.minute >= 5) or (jetzt_de.hour == 23)
 if abend_zeitfenster and konto.get("letzter_abendreport") != heute_de_str:
     konto["letzter_abendreport"] = heute_de_str
     meldungen.append(
         f"**[QUANT v8 TAGESREPORT {heute_de_str}]**\n"
-        f"• Portfolio: **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**) | Hebel: **{akt_hebel:.2f}x / {MAX_OVERNIGHT_LEVERAGE:.1f}x**\n"
+        f"• Portfolio: **{gesamt_wert:,.2f} $** (**{gesamt_pnl:+,.2f} $ / {gesamt_pct:+.2f} %**) | v8-Hebel: **{akt_hebel:.2f}x / {V8_KAPITAL_ANTEIL:.1f}x**\n"
         f"• Positionen: **{offene_pos_anzahl} / {MAX_OFFENE_POS}** | Kill-Switch: **{'AKTIV' if kill else 'OK'}**"
     )
 
@@ -853,14 +912,14 @@ signale_export = {
 with open(TELEMETRIE_DATEI, "w", encoding="utf-8") as f:
     json.dump({
         "aktualisiert": neuester_zeitstempel,
-        "engine": f"Quant v8 ETF/FX/Crypto ({len(QUANT_V3_MARKETS)} Märkte | {MAX_OVERNIGHT_LEVERAGE:.1f}x)",
-        "us_markt_offen": us_hauptboerse,
+        "engine": f"Quant v8 ({int(V8_KAPITAL_ANTEIL * 100)}%) + ORB15 Intraday ({int((1.0 - V8_KAPITAL_ANTEIL) * 100)}%)",        "us_markt_offen": us_hauptboerse,
         "session_24_5_aktiv": session_24_5_aktiv,
         "session_name": session_name,
         "broker_equity": broker_equity,
         "broker_cash": broker_cash,
         "broker_regt_bp": broker_regt_bp,
         "broker_positionen": broker_positionen_details,
+        "orb_geschuetzte_symbole": sorted(orb_geschuetzt),
         "portfolio_wert": gesamt_wert,
         "portfolio_pnl": gesamt_pnl,
         "portfolio_pct": round(gesamt_pct, 2),
@@ -877,10 +936,13 @@ with open(TELEMETRIE_DATEI, "w", encoding="utf-8") as f:
     }, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
 
 # 11. Terminal-Ausgabe
-print(f"\n=== QUANT v8 LIVE ({len(QUANT_V3_MARKETS)} Märkte | Max {MAX_OVERNIGHT_LEVERAGE:.1f}x | Max {MAX_OFFENE_POS} Pos) | {neuester_zeitstempel} ===")
+print(f"\n=== QUANT v8 LIVE ({len(QUANT_V3_MARKETS)} Märkte | 80% Kern / 20% ORB15 | Max {MAX_OFFENE_POS} Pos) | {neuester_zeitstempel} ===")
 print(f"Alpaca Demokonto: Equity {broker_equity:,.2f} $ | Cash {broker_cash:,.2f} $ | Reg-T BP {broker_regt_bp:,.2f} $")
 print(f"Session:          {session_name} | US-Check: {'HEUTE OK' if konto['letzter_check_us'] == heute_ny_str else 'WARTET AUF US-OPEN (15:30 MEZ)'}")
-print(f"Risiko & Schutz:  Hebel {akt_hebel:.2f}x / {MAX_OVERNIGHT_LEVERAGE:.1f}x | DD: {curr_dd * 100:+.2f} % | Kill-Switch: {'AKTIV' if kill else 'OK'}\n")
+print(f"Risiko & Schutz:  v8-Hebel {akt_hebel:.2f}x / {V8_KAPITAL_ANTEIL:.2f}x | DD: {curr_dd * 100:+.2f} % | Kill-Switch: {'AKTIV' if kill else 'OK'}")
+if orb_geschuetzt:
+    print(f"ORB15-Schutz:     {', '.join(sorted(orb_geschuetzt))} (vom v8-Kern ausgespart)")
+print()
 
 print(f"AKTIVE POSITIONEN ({offene_pos_anzahl}/{MAX_OFFENE_POS}):")
 if offene_pos_anzahl == 0:
@@ -911,10 +973,17 @@ for key in ALLE_SLOT_KEYS:
 print("-" * 108)
 print(
     f"QUANT v8 PORTFOLIO: {gesamt_wert:,.2f} $ ({gesamt_pnl:+,.2f} $ | {gesamt_pct:+.2f} %) | "
-    f"Cash: {gesamt_cash:,.2f} $ | Hebel: {akt_hebel:.2f}x | Trend (>SMA200): {over_200_cnt}/{len(ALLE_SLOT_KEYS)}"
+    f"Cash: {gesamt_cash:,.2f} $ | v8-Hebel: {akt_hebel:.2f}x | Trend (>SMA200): {over_200_cnt}/{len(ALLE_SLOT_KEYS)}"
 )
 
 if meldungen:
     text = "\n\n".join(meldungen)
     print("\n" + text.replace("**", ""))
     sende_discord(text)
+
+# 12. Aktiver ORB15-Intraday-Satellit (20 %-Topf, isoliert vom v8-Kern)
+if run_orb_satellite is not None:
+    try:
+        run_orb_satellite(dry_run=False)
+    except Exception as e:
+        print(f"[ORB15 SATELLIT FEHLER] {e}")

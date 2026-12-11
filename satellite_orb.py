@@ -1,0 +1,576 @@
+import argparse
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, time as dt_time, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# === KONFIGURATION (validiertes 3-Jahres-Setup: ORB15 Intraday) ===
+SATELLITE_ALLOCATION = 0.20   # 20 % der Konto-Equity für den aktiven Satelliten
+MAX_GLEICHZEITIG = 3          # Top-3 "Stocks in Play" pro Tag
+MAX_POS_ANTEIL = 0.33         # 0.33 = konservativ (11,4% CAGR / -11,1% DD) | 0.50 = offensiv (17,4% / -16,5%)
+RISIKO_1R = 0.01              # 1,0 % Risiko des Satelliten-Topfs pro Trade
+MIN_RVOL_SOT = 1.40           # Mind. 1,4x Eröffnungs-Volumen oder Order-Frequenz (SOT) vs. 15-Tage-Schnitt
+MIN_BODY_PCT = 0.40           # Klare Richtung der 15m-Eröffnungskerze
+TP_MULT = 3.0                 # Festes 3,0R Take-Profit
+ALLOW_SHORT = True            # True = Long+Short | False = Long-Only (PF 1.32, geringerer DD)
+MAX_SLIPPAGE_CHASE = 0.0020   # Max. 0,20 % Toleranz, falls Ausbruch schon bei 09:46 NY leicht gelaufen ist
+STATE_FILE = "orb_state.json"
+
+# 4 Fokus-Märkte (Nasdaq, Dow Jones, Bitcoin-ETF, Gold) + 19 Momentum-Titel
+ORB_UNIVERSUM = [
+    "QQQ", "DIA", "IBIT", "GLD",
+    "SMH", "NVDA", "AMD", "AVGO",
+    "TSLA", "META", "MSFT", "AMZN", "AAPL",
+    "GOOGL", "NFLX", "COIN", "PLTR", "MSTR",
+    "SHOP", "UBER", "CRWD", "PANW", "JPM",
+]
+
+
+class AlpacaClient:
+    def __init__(self):
+        self.key = os.getenv("ALPACA_API_KEY") or os.getenv("APCA_API_KEY_ID")
+        self.sec = os.getenv("ALPACA_SECRET_KEY") or os.getenv("APCA_API_SECRET_KEY")
+        if not self.key or not self.sec:
+            raise RuntimeError("ALPACA_API_KEY / ALPACA_SECRET_KEY fehlen in .env")
+        raw_base = (
+            os.getenv("ALPACA_BASE_URL")
+            or os.getenv("APCA_API_BASE_URL")
+            or "https://paper-api.alpaca.markets"
+        ).rstrip("/")
+        if raw_base.endswith("/v2"):
+            raw_base = raw_base[:-3]
+        self.trade_base = raw_base
+        self.data_base = "https://data.alpaca.markets"
+        self.headers = {
+            "APCA-API-KEY-ID": self.key,
+            "APCA-API-SECRET-KEY": self.sec,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    def request(self, method: str, url: str, payload: dict | None = None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=self.headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Alpaca HTTP {e.code} ({method} {url}): {body}") from e
+
+    def get_account(self) -> dict:
+        return self.request("GET", f"{self.trade_base}/v2/account")
+
+    def get_clock(self) -> dict:
+        return self.request("GET", f"{self.trade_base}/v2/clock")
+
+    def get_positions(self) -> list[dict]:
+        return self.request("GET", f"{self.trade_base}/v2/positions")
+
+    def get_asset(self, sym: str) -> dict:
+        return self.request("GET", f"{self.trade_base}/v2/assets/{sym}")
+
+    def get_orders(self, status: str = "open", after: str | None = None, nested: bool = True) -> list[dict]:
+        params = {"status": status, "limit": "200", "nested": str(nested).lower()}
+        if after:
+            params["after"] = after
+        url = f"{self.trade_base}/v2/orders?{urllib.parse.urlencode(params)}"
+        return self.request("GET", url)
+
+    def submit_order(self, order_payload: dict) -> dict:
+        return self.request("POST", f"{self.trade_base}/v2/orders", payload=order_payload)
+
+    def cancel_order(self, order_id: str):
+        return self.request("DELETE", f"{self.trade_base}/v2/orders/{order_id}")
+
+    def get_latest_price(self, sym: str) -> float | None:
+        url = f"{self.data_base}/v2/stocks/{sym}/trades/latest?feed=sip"
+        try:
+            res = self.request("GET", url)
+            px = res.get("trade", {}).get("p")
+            return float(px) if px is not None else None
+        except Exception:
+            return None
+
+    def get_5m_bars(self, sym: str, tage: int = 30) -> pd.DataFrame:
+        start_iso = (datetime.now(timezone.utc) - timedelta(days=tage)).strftime("%Y-%m-%dT00:00:00Z")
+        bars = []
+        page_token = None
+        for _ in range(10):
+            params = {
+                "timeframe": "5Min",
+                "start": start_iso,
+                "limit": "10000",
+                "adjustment": "all",
+                "feed": "sip",
+            }
+            if page_token:
+                params["page_token"] = page_token
+            url = f"{self.data_base}/v2/stocks/{sym}/bars?{urllib.parse.urlencode(params)}"
+            res = self.request("GET", url)
+            bars.extend(res.get("bars") or [])
+            page_token = res.get("next_page_token")
+            if not page_token:
+                break
+
+        if not bars:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(bars)
+        df["t"] = pd.to_datetime(df["t"], utc=True).dt.tz_convert("America/New_York").dt.tz_localize(None)
+        df = df.set_index("t").sort_index()
+        df = df.rename(columns={
+            "o": "Open", "h": "High", "l": "Low", "c": "Close",
+            "v": "Volume", "n": "Trades", "vw": "BarVWAP",
+        })
+        df = df[["Open", "High", "Low", "Close", "Volume", "Trades", "BarVWAP"]].dropna()
+        df = df[~df.index.duplicated(keep="last")]
+        return df.between_time("09:30", "15:55").copy()
+
+
+def berechne_vp_va(highs: np.ndarray, lows: np.ndarray, vws: np.ndarray, vols: np.ndarray, bins: int = 20):
+    lo, hi, tot = float(np.min(lows)), float(np.max(highs)), float(np.sum(vols))
+    if hi <= lo or tot <= 0:
+        return np.nan, np.nan
+    hist, edges = np.histogram(vws, bins=bins, range=(lo, hi), weights=vols)
+    poc_idx = int(np.argmax(hist))
+    left, right = poc_idx, poc_idx
+    acc = float(hist[poc_idx])
+    ziel = 0.70 * tot
+    while acc < ziel and (left > 0 or right < bins - 1):
+        vl = float(hist[left - 1]) if left > 0 else -1.0
+        vr = float(hist[right + 1]) if right < bins - 1 else -1.0
+        if vl >= vr:
+            left -= 1
+            acc += max(0.0, vl)
+        else:
+            right += 1
+            acc += max(0.0, vr)
+    return float(edges[left]), float(edges[right + 1])
+
+
+def lade_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def speichere_state(state: dict):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def pruefe_kandidat_aus_df(sym: str, df: pd.DataFrame, today_date) -> tuple[dict | None, str]:
+    if df.empty:
+        return None, "keine Daten"
+
+    dates = df.index.date
+    heute_df = df[dates == today_date]
+    if heute_df.empty:
+        return None, "kein Handelstag"
+
+    b15 = heute_df[(heute_df.index.time >= dt_time(9, 30)) & (heute_df.index.time <= dt_time(9, 40))]
+    if len(b15) < 3:
+        return None, f"nur {len(b15)}/3 15m-Bars"
+
+    vor_tage = sorted({d for d in dates if d < today_date})
+    if len(vor_tage) < 10:
+        return None, "zu wenig Historie"
+
+    hist_v15, hist_s15 = [], []
+    for d in vor_tage[-15:]:
+        g = df[dates == d]
+        gb15 = g[(g.index.time >= dt_time(9, 30)) & (g.index.time <= dt_time(9, 40))]
+        if len(gb15) == 3:
+            hist_v15.append(float(gb15["Volume"].sum()))
+            hist_s15.append(float(gb15["Trades"].sum()))
+
+    if len(hist_v15) < 8 or np.mean(hist_v15) <= 0 or np.mean(hist_s15) <= 0:
+        return None, "zu wenig 15m-Vergleichstage"
+
+    # Vortages-Cash-Session Value Area (Balance-Filter)
+    gestern_df = df[dates == vor_tage[-1]]
+    pd_val, pd_vah = berechne_vp_va(
+        gestern_df["High"].to_numpy(),
+        gestern_df["Low"].to_numpy(),
+        gestern_df["BarVWAP"].to_numpy(),
+        gestern_df["Volume"].to_numpy(),
+    )
+
+    o15 = float(b15["Open"].iloc[0])
+    h15 = float(b15["High"].max())
+    l15 = float(b15["Low"].min())
+    c15 = float(b15["Close"].iloc[-1])
+    v15 = float(b15["Volume"].sum())
+    s15 = float(b15["Trades"].sum())
+    vw15 = float((b15["BarVWAP"] * b15["Volume"]).sum() / max(1.0, v15))
+
+    rng_pct = (h15 - l15) / max(1e-6, c15)
+    bp15 = abs(c15 - o15) / max(1e-6, h15 - l15)
+    rvol = v15 / float(np.mean(hist_v15))
+    sot = s15 / float(np.mean(hist_s15))
+
+    if not (0.0020 <= rng_pct <= 0.035):
+        return None, f"Range {rng_pct*100:.2f}% außerhalb [0.2%, 3.5%]"
+    if bp15 < MIN_BODY_PCT:
+        return None, f"Body {bp15:.2f} < {MIN_BODY_PCT} (RVOL={rvol:.2f}, SOT={sot:.2f})"
+    if max(rvol, sot) < MIN_RVOL_SOT:
+        return None, f"RVOL={rvol:.2f} / SOT={sot:.2f} < {MIN_RVOL_SOT}"
+
+    side = "LONG" if c15 > o15 else "SHORT"
+    if side == "SHORT" and not ALLOW_SHORT:
+        return None, "SHORT deaktiviert"
+
+    # Qualitäts-Filter: 15m-VWAP-Kohärenz + kein Ausbruch mitten in der Vortages-Value-Area
+    if side == "LONG" and c15 < vw15:
+        return None, f"LONG unter 15m-VWAP ({c15:.2f} < {vw15:.2f})"
+    if side == "SHORT" and c15 > vw15:
+        return None, f"SHORT über 15m-VWAP ({c15:.2f} > {vw15:.2f})"
+
+    trigger = h15 if side == "LONG" else l15
+    raw_sl = l15 if side == "LONG" else h15
+    if np.isfinite(pd_val) and np.isfinite(pd_vah) and (pd_val <= trigger <= pd_vah):
+        return None, f"in Vortages-VA [{pd_val:.2f}..{pd_vah:.2f}] (RVOL={rvol:.2f}, SOT={sot:.2f})"
+
+    return {
+        "sym": sym,
+        "side": side,
+        "trigger": round(trigger, 2),
+        "raw_sl": round(raw_sl, 2),
+        "rvol": round(rvol, 2),
+        "sot": round(sot, 2),
+        "score": round(0.5 * rvol + 0.5 * sot, 3),
+        "bp": round(bp15, 2),
+    }, "OK"
+
+
+def pruefe_kandidat(client: AlpacaClient, sym: str, today_date) -> dict | None:
+    df = client.get_5m_bars(sym, tage=32)
+    cand, _ = pruefe_kandidat_aus_df(sym, df, today_date)
+    return cand
+
+
+def storniere_unausgefuehrte_orb_orders(client: AlpacaClient, prefix: str, dry_run: bool):
+    offene = client.get_orders(status="open", nested=True)
+    count = 0
+    for o in offene:
+        cid = o.get("client_order_id") or ""
+        if cid.startswith(prefix) and o.get("status") in ("new", "accepted", "held", "pending_new"):
+            print(f"  [ORB15 12:00] Storniere unausgeführte Entry-Order: {o['symbol']} ({cid})")
+            if not dry_run:
+                client.cancel_order(o["id"])
+            count += 1
+    if count == 0:
+        print("  [ORB15] Keine offenen Entry-Orders zum Stornieren.")
+
+
+def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_iso: str, dry_run: bool):
+    heute_orders = client.get_orders(status="all", after=today_iso, nested=True)
+    orb_filled: dict[str, dict] = {}
+    for o in heute_orders:
+        cid = o.get("client_order_id") or ""
+        if cid.startswith(prefix) and float(o.get("filled_qty") or 0) > 0:
+            sym = o["symbol"]
+            orb_filled[sym] = {
+                "side": o["side"],
+                "qty": int(float(o["filled_qty"])),
+                "legs": o.get("legs") or [],
+            }
+
+    if not orb_filled:
+        print("  [ORB15 EOD] Keine offenen Satelliten-Positionen für Glattstellung.")
+        return
+
+    broker_pos = {p["symbol"]: p for p in client.get_positions()}
+    open_orders = client.get_orders(status="open", nested=False)
+
+    for sym, info in orb_filled.items():
+        if sym not in broker_pos:
+            continue
+        pos = broker_pos[sym]
+        pos_qty = abs(int(float(pos["qty"])))
+        if pos_qty <= 0:
+            continue
+
+        leg_ids = {lg["id"] for lg in info["legs"] if lg.get("id")}
+        for oo in open_orders:
+            if oo["symbol"] == sym and (oo["id"] in leg_ids or (oo.get("client_order_id") or "").startswith(prefix)):
+                print(f"  [ORB15 EOD] Storniere Bracket-Leg {oo['type']} auf {sym}")
+                if not dry_run:
+                    try:
+                        client.cancel_order(oo["id"])
+                    except Exception as e:
+                        print(f"    Warnung Cancel {sym}: {e}")
+
+        if not dry_run:
+            time.sleep(0.6)
+
+        close_qty = min(pos_qty, info["qty"])
+        close_side = "sell" if info["side"] == "buy" else "buy"
+        print(f"  [ORB15 EOD] Schließe Satelliten-Position: {close_side.upper()} {close_qty}x {sym} (Market)")
+        if not dry_run:
+            client.submit_order({
+                "symbol": sym,
+                "qty": str(close_qty),
+                "side": close_side,
+                "type": "market",
+                "time_in_force": "day",
+                "client_order_id": f"{prefix}_{sym}_EOD",
+            })
+
+
+def get_active_orb_symbols() -> set[str]:
+    """Liefert alle Symbole, die heute vom ORB15-Satelliten verwaltet werden (Schutz für den v8-Kern)."""
+    try:
+        now_ny = pd.Timestamp.now(tz="America/New_York")
+        today_str = now_ny.strftime("%Y-%m-%d")
+        prefix = f"ORB15_{now_ny.strftime('%Y%m%d')}"
+        client = AlpacaClient()
+        orders = client.get_orders(status="all", after=f"{today_str}T00:00:00Z", nested=False)
+        return {
+            o["symbol"]
+            for o in orders
+            if (o.get("client_order_id") or "").startswith(prefix)
+            and (
+                o.get("status") in ("new", "accepted", "held", "pending_new", "partially_filled")
+                or float(o.get("filled_qty") or 0) > 0
+            )
+        }
+    except Exception as e:
+        print(f"  [ORB15] Warnung beim Lesen aktiver Satelliten-Symbole: {e}")
+        return set()
+
+
+def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
+    if test_scan:
+        dry_run = True
+
+    now_ny = pd.Timestamp.now(tz="America/New_York")
+    today_date = now_ny.date()
+    now_t = now_ny.time()
+
+    client = AlpacaClient()
+
+    if test_scan:
+        ref_df = client.get_5m_bars("QQQ", tage=10)
+        if ref_df.empty:
+            print("  [ORB15 TEST] Konnte keine Referenz-Daten für QQQ laden.")
+            return
+        today_date = ref_df.index[-1].date()
+
+    today_str = today_date.strftime("%Y-%m-%d")
+    today_compact = today_date.strftime("%Y%m%d")
+    today_iso = f"{today_str}T00:00:00Z"
+    prefix = f"ORB15_{today_compact}"
+
+    modus_lbl = f"TestScan={today_str}" if test_scan else f"DryRun={dry_run}"
+    print(f"\n=== ORB15 INTRADAY SATELLIT | NY-Zeit: {now_ny.strftime('%Y-%m-%d %H:%M:%S')} | {modus_lbl} ===")
+
+    if not test_scan:
+        clock = client.get_clock()
+        if not clock.get("is_open") and not dry_run:
+            print("  [ORB15] US-Börse geschlossen -> überspringe.")
+            return
+
+        # 1. EOD-Glattstellung ab 15:50 NY (0 $ Overnight-Margin-Zins)
+        if now_t >= dt_time(15, 50):
+            schliesse_orb_eod(client, prefix, today_iso, dry_run=dry_run)
+            return
+
+        # 2. Ab 12:00 NY unausgeführte Entry-Stop-Orders entfernen
+        if now_t >= dt_time(12, 0):
+            storniere_unausgefuehrte_orb_orders(client, prefix, dry_run=dry_run)
+            return
+
+        # 3. Einstiegsfenster 09:45 - 10:15 NY (einmalig pro Tag)
+        if not (dt_time(9, 45) <= now_t <= dt_time(10, 15)) and not dry_run:
+            print("  [ORB15] Außerhalb Scan-Fenster (09:45–10:15 NY). Aktive Bracket-Orders laufen direkt bei Alpaca.")
+            return
+
+        state = lade_state()
+        heute_orders = client.get_orders(status="all", after=today_iso, nested=False)
+        bereits_gesendet = any((o.get("client_order_id") or "").startswith(prefix) for o in heute_orders)
+        if (state.get("last_scan_date") == today_str or bereits_gesendet) and not dry_run:
+            print(f"  [ORB15] Scan für {today_str} bereits ausgeführt -> keine doppelten Orders.")
+            return
+    else:
+        state = lade_state()
+
+    acc = client.get_account()
+    equity = float(acc.get("equity") or 0.0)
+    bp = float(acc.get("buying_power") or 0.0)
+    sat_equity = equity * SATELLITE_ALLOCATION
+    risk_usd = sat_equity * RISIKO_1R
+    max_pos_usd = sat_equity * MAX_POS_ANTEIL
+
+    print(f"  Konto-Equity: {equity:,.2f} $ | Buying Power: {bp:,.2f} $ | Satelliten-Topf (20%): {sat_equity:,.2f} $")
+    if bp < 500.0:
+        print("  [ORB15] WARNUNG: Zu wenig Buying Power.")
+        if not test_scan:
+            return
+        print("  [ORB15 TEST] Rechne Test-Stückzahlen trotzdem gegen den 20%-Satelliten-Topf durch.")
+
+    # Symbole des Quant-v8-Kerns schützen (keine Überschneidung!)
+    offene_broker_syms = {p["symbol"] for p in client.get_positions()}
+    if offene_broker_syms:
+        print(f"  Geschützte Bestands-Positionen (v8-Kern): {', '.join(sorted(offene_broker_syms))}")
+
+    kandidaten = []
+    for sym in ORB_UNIVERSUM:
+        if sym in offene_broker_syms:
+            continue
+        try:
+            cand = pruefe_kandidat(client, sym, today_date)
+            if cand:
+                kandidaten.append(cand)
+        except Exception as e:
+            print(f"  Warnung Scan {sym}: {e}")
+
+    kandidaten.sort(key=lambda x: x["score"], reverse=True)
+    print(f"  Qualifizierte ORB15-Kandidaten ({today_str}): {len(kandidaten)}")
+
+    platziert = 0
+    sim_bp = bp if bp >= 500.0 else sat_equity
+    for cand in kandidaten:
+        if platziert >= MAX_GLEICHZEITIG:
+            break
+
+        sym = cand["sym"]
+        side = cand["side"]
+        trig = cand["trigger"]
+        raw_sl = cand["raw_sl"]
+
+        if side == "SHORT":
+            try:
+                asset = client.get_asset(sym)
+                if not (asset.get("shortable") and asset.get("easy_to_borrow")):
+                    print(f"  Überspringe SHORT {sym}: nicht easy-to-borrow.")
+                    continue
+            except Exception:
+                continue
+
+        order_type = "stop"
+        entry_ref = trig
+
+        if not test_scan:
+            last_px = client.get_latest_price(sym)
+            if last_px is None or last_px <= 0:
+                continue
+            if side == "LONG" and last_px >= trig:
+                if (last_px - trig) / trig <= MAX_SLIPPAGE_CHASE:
+                    order_type = "market"
+                    entry_ref = last_px
+                else:
+                    print(f"  Überspringe LONG {sym}: bereits über 0,20 % über Trigger ({last_px:.2f} vs {trig:.2f}).")
+                    continue
+            elif side == "SHORT" and last_px <= trig:
+                if (trig - last_px) / trig <= MAX_SLIPPAGE_CHASE:
+                    order_type = "market"
+                    entry_ref = last_px
+                else:
+                    print(f"  Überspringe SHORT {sym}: bereits über 0,20 % unter Trigger ({last_px:.2f} vs {trig:.2f}).")
+                    continue
+
+        sl_dist = max(entry_ref * 0.003, min(entry_ref * 0.018, abs(entry_ref - raw_sl)))
+        if side == "LONG":
+            sl_px = round(entry_ref - sl_dist, 2)
+            tp_px = round(entry_ref + TP_MULT * sl_dist, 2)
+            if sl_px >= entry_ref - 0.01 or tp_px <= entry_ref + 0.01:
+                continue
+        else:
+            sl_px = round(entry_ref + sl_dist, 2)
+            tp_px = round(entry_ref - TP_MULT * sl_dist, 2)
+            if sl_px <= entry_ref + 0.01 or tp_px >= entry_ref - 0.01:
+                continue
+
+        qty = int(min(risk_usd / sl_dist, max_pos_usd / entry_ref, (sim_bp * 0.90) / entry_ref))
+        if qty < 1:
+            continue
+
+        order_payload = {
+            "symbol": sym,
+            "qty": str(qty),
+            "side": "buy" if side == "LONG" else "sell",
+            "type": order_type,
+            "time_in_force": "day",
+            "order_class": "bracket",
+            "take_profit": {"limit_price": f"{tp_px:.2f}"},
+            "stop_loss": {"stop_price": f"{sl_px:.2f}"},
+            "client_order_id": f"{prefix}_{sym}",
+        }
+        if order_type == "stop":
+            order_payload["stop_price"] = f"{trig:.2f}"
+
+        print(
+            f"  -> PLATZIERE {side:<5} {qty:>3}x {sym:<5} [{order_type.upper():<6}] | "
+            f"Entry={entry_ref:.2f} | SL={sl_px:.2f} | TP={tp_px:.2f} (3R) | "
+            f"RVOL={cand['rvol']} SOT={cand['sot']} Score={cand['score']}"
+        )
+
+        if not dry_run:
+            try:
+                client.submit_order(order_payload)
+                sim_bp -= qty * entry_ref
+                platziert += 1
+            except Exception as e:
+                print(f"    FEHLER Order {sym}: {e}")
+        else:
+            sim_bp -= qty * entry_ref
+            platziert += 1
+
+    if not dry_run:
+        state["last_scan_date"] = today_str
+        state["last_placed"] = platziert
+        speichere_state(state)
+
+    print(f"  [ORB15] Durchlauf beendet ({platziert} Bracket-Orders {'simuliert' if dry_run else 'gesendet'}).")
+
+
+def diagnose_letzte_tage(tage: int = 5):
+    client = AlpacaClient()
+    print(f"\n=== ORB15 DIAGNOSE: LETZTE {tage} HANDELSTAGE (alle {len(ORB_UNIVERSUM)} Titel) ===")
+    dfs = {sym: client.get_5m_bars(sym, tage=35) for sym in ORB_UNIVERSUM}
+    ref_days = sorted({d for d in dfs["QQQ"].index.date})[-tage:]
+
+    for d in ref_days:
+        treffer = []
+        fokus_logs = []
+        for sym in ORB_UNIVERSUM:
+            cand, grund = pruefe_kandidat_aus_df(sym, dfs[sym], d)
+            if cand:
+                treffer.append(cand)
+            if sym in ("QQQ", "DIA", "IBIT", "GLD"):
+                fokus_logs.append(f"{sym}: {grund}")
+        treffer.sort(key=lambda x: x["score"], reverse=True)
+        top3 = ", ".join(
+            f"{c['sym']} {c['side']} @{c['trigger']} (SL {c['raw_sl']} | RVOL {c['rvol']} SOT {c['sot']})"
+            for c in treffer[:MAX_GLEICHZEITIG]
+        ) or "keine (Balance-Tag)"
+        print(f"  {d} | Treffer: {len(treffer):>2} | Top-3: {top3}")
+        print("             | Fokus: " + " | ".join(fokus_logs))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="ORB15 Intraday Live-Satellit")
+    parser.add_argument("--dry-run", action="store_true", help="Nur simulieren, keine Orders an Alpaca senden")
+    parser.add_argument("--test-scan", action="store_true", help="09:45-Scan sofort auf letztem Handelstag simulieren")
+    parser.add_argument("--diagnose", action="store_true", help="Letzte 5 Handelstage inkl. Filter-Gründen prüfen")
+    args = parser.parse_args()
+    if args.diagnose:
+        diagnose_letzte_tage(5)
+    else:
+        run_orb_satellite(dry_run=args.dry_run, test_scan=args.test_scan)
