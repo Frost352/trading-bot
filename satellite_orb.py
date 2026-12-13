@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import os
 import time
@@ -6,6 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, time as dt_time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -26,6 +28,7 @@ TP_MULT = 3.0                 # Festes 3,0R Take-Profit
 ALLOW_SHORT = True            # True = Long+Short | False = Long-Only (PF 1.32, geringerer DD)
 MAX_SLIPPAGE_CHASE = 0.0020   # Max. 0,20 % Toleranz, falls Ausbruch schon bei 09:46 NY leicht gelaufen ist
 STATE_FILE = "orb_state.json"
+JOURNAL_FILE = "alpaca_journal.csv"
 
 # 4 Fokus-Märkte (Nasdaq, Dow Jones, Bitcoin-ETF, Gold) + 19 Momentum-Titel
 ORB_UNIVERSUM = [
@@ -37,6 +40,23 @@ ORB_UNIVERSUM = [
 ]
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        return float(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_ts_berlin(iso_str: str | None) -> str:
+    if not iso_str:
+        return datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d %H:%M:%S MEZ")
+    try:
+        ts = pd.to_datetime(iso_str, utc=True).tz_convert("Europe/Berlin")
+        return ts.strftime("%Y-%m-%d %H:%M:%S MEZ")
+    except Exception:
+        return str(iso_str)
+
+
 def sende_orb_discord(nachricht: str):
     if not DISCORD_WEBHOOK_URL:
         return
@@ -46,7 +66,7 @@ def sende_orb_discord(nachricht: str):
         data=daten,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "ORB15Satellite/1.0",
+            "User-Agent": "ORB15Satellite/1.1",
         },
     )
     try:
@@ -54,6 +74,20 @@ def sende_orb_discord(nachricht: str):
             pass
     except Exception as e:
         print(f"  [ORB15 Discord-Hinweis] {e}")
+
+
+def logge_orb_journal(eintrag: dict):
+    fieldnames = [
+        "Strategie", "Symbol", "Einstieg_Zeit", "Ausstieg_Zeit",
+        "Einstieg_Kurs", "Ausstieg_Kurs", "Anteile", "Grund",
+        "Gewinn_USD", "Gewinn_Pct", "Topf_Neu",
+    ]
+    datei_existiert = os.path.exists(JOURNAL_FILE) and os.path.getsize(JOURNAL_FILE) > 0
+    with open(JOURNAL_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not datei_existiert:
+            writer.writeheader()
+        writer.writerow(eintrag)
 
 
 class AlpacaClient:
@@ -195,6 +229,147 @@ def speichere_state(state: dict):
         json.dump(state, f, indent=2)
 
 
+def sync_orb_journal(client: AlpacaClient, dry_run: bool = False) -> int:
+    """
+    Gleicht geschlossene ORB15-Trades der letzten 5 Tage (TP, SL, EOD oder manuell)
+    gegen Alpaca ab und schreibt jeden abgeschlossenen Trade genau einmal in alpaca_journal.csv.
+    """
+    state = lade_state()
+    synced_ids = list(state.get("synced_order_ids") or [])
+    synced_set = set(synced_ids)
+
+    after_5d = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT00:00:00Z")
+    try:
+        all_orders = client.get_orders(status="all", after=after_5d, nested=True)
+        open_pos_syms = {p["symbol"] for p in client.get_positions() if abs(_safe_float(p.get("qty"))) > 1e-6}
+        equity_now = round(_safe_float(client.get_account().get("equity")), 2)
+    except Exception as e:
+        print(f"  [ORB15 Journal-Sync Warnung] {e}")
+        return 0
+
+    eod_by_cid = {
+        (o.get("client_order_id") or ""): o
+        for o in all_orders
+        if (o.get("client_order_id") or "").endswith("_EOD") and _safe_float(o.get("filled_qty")) > 0
+    }
+
+    neue_eintraege = 0
+    discord_zeilen = []
+
+    for o in all_orders:
+        cid = o.get("client_order_id") or ""
+        oid = o.get("id") or ""
+        if not cid.startswith("ORB15_") or cid.endswith("_EOD"):
+            continue
+        if not oid or oid in synced_set:
+            continue
+
+        entry_qty = _safe_float(o.get("filled_qty"))
+        entry_px = _safe_float(o.get("filled_avg_price"))
+        if entry_qty <= 0 or entry_px <= 0:
+            continue
+
+        sym = o["symbol"]
+        entry_side = o.get("side", "buy")
+        orb_dir = "LONG" if entry_side == "buy" else "SHORT"
+        entry_ts_raw = o.get("filled_at") or o.get("created_at") or ""
+        legs = o.get("legs") or []
+
+        exit_px = 0.0
+        exit_qty = 0.0
+        exit_ts_raw = ""
+        grund = ""
+
+        # 1. Bracket-Leg gefüllt (Take-Profit oder Stop-Loss)
+        for lg in legs:
+            if lg.get("status") == "filled" and _safe_float(lg.get("filled_qty")) > 0:
+                exit_px = _safe_float(lg.get("filled_avg_price"))
+                exit_qty = _safe_float(lg.get("filled_qty"))
+                exit_ts_raw = lg.get("filled_at") or lg.get("updated_at") or ""
+                grund = "ORB15 3R Take-Profit" if lg.get("type") == "limit" else "ORB15 Stop-Loss"
+                break
+
+        # 2. EOD-Market-Order um 15:50 NY gefüllt
+        if exit_px <= 0:
+            eod_o = eod_by_cid.get(f"{cid}_EOD")
+            if eod_o is not None:
+                exit_px = _safe_float(eod_o.get("filled_avg_price"))
+                exit_qty = _safe_float(eod_o.get("filled_qty"))
+                exit_ts_raw = eod_o.get("filled_at") or eod_o.get("updated_at") or ""
+                grund = "ORB15 EOD 15:50 NY"
+
+        # 3. Manueller Exit über Terminal / Alpaca-Dashboard (keine offene Pos & kein offenes Leg mehr)
+        if exit_px <= 0:
+            hat_offenes_leg = any(
+                lg.get("status") in ("new", "accepted", "held", "pending_new", "partially_filled")
+                for lg in legs
+            )
+            if sym in open_pos_syms or hat_offenes_leg:
+                continue  # Trade läuft noch
+
+            opp_side = "sell" if entry_side == "buy" else "buy"
+            entry_dt = pd.to_datetime(entry_ts_raw, utc=True, errors="coerce")
+            kandidat_exit = None
+            for cand_o in all_orders:
+                if cand_o.get("symbol") != sym or cand_o.get("side") != opp_side:
+                    continue
+                if _safe_float(cand_o.get("filled_qty")) <= 0 or _safe_float(cand_o.get("filled_avg_price")) <= 0:
+                    continue
+                c_dt = pd.to_datetime(cand_o.get("filled_at") or cand_o.get("updated_at"), utc=True, errors="coerce")
+                if pd.notna(entry_dt) and pd.notna(c_dt) and c_dt >= entry_dt:
+                    kandidat_exit = cand_o
+                    break
+            if kandidat_exit is None:
+                continue
+            exit_px = _safe_float(kandidat_exit.get("filled_avg_price"))
+            exit_qty = _safe_float(kandidat_exit.get("filled_qty"))
+            exit_ts_raw = kandidat_exit.get("filled_at") or kandidat_exit.get("updated_at") or ""
+            grund = "ORB15 Manueller Exit"
+
+        qty = min(entry_qty, exit_qty)
+        investiert = qty * entry_px
+        pnl_usd = (exit_px - entry_px) * qty if orb_dir == "LONG" else (entry_px - exit_px) * qty
+        pnl_pct = (pnl_usd / investiert * 100.0) if investiert > 0 else 0.0
+
+        eintrag = {
+            "Strategie": f"{sym} | ORB15_{orb_dir}",
+            "Symbol": sym,
+            "Einstieg_Zeit": _format_ts_berlin(entry_ts_raw),
+            "Ausstieg_Zeit": _format_ts_berlin(exit_ts_raw),
+            "Einstieg_Kurs": round(entry_px, 2),
+            "Ausstieg_Kurs": round(exit_px, 2),
+            "Anteile": int(qty) if float(qty).is_integer() else round(qty, 4),
+            "Grund": grund,
+            "Gewinn_USD": round(pnl_usd, 2),
+            "Gewinn_Pct": round(pnl_pct, 2),
+            "Topf_Neu": equity_now,
+        }
+
+        print(
+            f"  [ORB15 JOURNAL] {sym} {orb_dir} ({grund}) | "
+            f"{entry_px:.2f} -> {exit_px:.2f} $ | G/V: {pnl_usd:+.2f} $ ({pnl_pct:+.2f} %)"
+        )
+
+        if not dry_run:
+            logge_orb_journal(eintrag)
+            synced_ids.append(oid)
+            synced_set.add(oid)
+            discord_zeilen.append(
+                f"• **{sym} {orb_dir}** ({grund}) | {entry_px:.2f} -> {exit_px:.2f} $ | "
+                f"Ergebnis: **{pnl_usd:+.2f} $ ({pnl_pct:+.2f} %)**"
+            )
+        neue_eintraege += 1
+
+    if neue_eintraege > 0 and not dry_run:
+        state["synced_order_ids"] = synced_ids[-200:]
+        state["last_journal_sync"] = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d %H:%M:%S")
+        speichere_state(state)
+        if discord_zeilen:
+            sende_orb_discord("**[ORB15 TRADE-ERGEBNIS | JOURNAL SYNC]**\n" + "\n".join(discord_zeilen))
+
+    return neue_eintraege
+
+
 def pruefe_kandidat_aus_df(sym: str, df: pd.DataFrame, today_date) -> tuple[dict | None, str]:
     if df.empty:
         return None, "keine Daten"
@@ -223,7 +398,6 @@ def pruefe_kandidat_aus_df(sym: str, df: pd.DataFrame, today_date) -> tuple[dict
     if len(hist_v15) < 8 or np.mean(hist_v15) <= 0 or np.mean(hist_s15) <= 0:
         return None, "zu wenig 15m-Vergleichstage"
 
-    # Vortages-Cash-Session Value Area (Balance-Filter)
     gestern_df = df[dates == vor_tage[-1]]
     pd_val, pd_vah = berechne_vp_va(
         gestern_df["High"].to_numpy(),
@@ -256,7 +430,6 @@ def pruefe_kandidat_aus_df(sym: str, df: pd.DataFrame, today_date) -> tuple[dict
     if side == "SHORT" and not ALLOW_SHORT:
         return None, "SHORT deaktiviert"
 
-    # Qualitäts-Filter: 15m-VWAP-Kohärenz + kein Ausbruch mitten in der Vortages-Value-Area
     if side == "LONG" and c15 < vw15:
         return None, f"LONG unter 15m-VWAP ({c15:.2f} < {vw15:.2f})"
     if side == "SHORT" and c15 > vw15:
@@ -315,11 +488,11 @@ def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_str: str, today_i
     orb_filled: dict[str, dict] = {}
     for o in heute_orders:
         cid = o.get("client_order_id") or ""
-        if cid.startswith(prefix) and float(o.get("filled_qty") or 0) > 0:
+        if cid.startswith(prefix) and not cid.endswith("_EOD") and _safe_float(o.get("filled_qty")) > 0:
             sym = o["symbol"]
             orb_filled[sym] = {
                 "side": o["side"],
-                "qty": int(float(o["filled_qty"])),
+                "qty": int(_safe_float(o.get("filled_qty"))),
                 "legs": o.get("legs") or [],
             }
 
@@ -335,7 +508,7 @@ def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_str: str, today_i
         if sym not in broker_pos:
             continue
         pos = broker_pos[sym]
-        pos_qty = abs(int(float(pos["qty"])))
+        pos_qty = abs(int(_safe_float(pos["qty"])))
         if pos_qty <= 0:
             continue
 
@@ -374,6 +547,8 @@ def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_str: str, today_i
         sende_orb_discord(
             "**[ORB15 EOD 15:50 NY]** Satelliten-Positionen glattgestellt: " + ", ".join(geschlossen)
         )
+        time.sleep(1.5)
+        sync_orb_journal(client, dry_run=False)
 
 
 def get_active_orb_symbols() -> set[str]:
@@ -390,7 +565,7 @@ def get_active_orb_symbols() -> set[str]:
             if (o.get("client_order_id") or "").startswith(prefix)
             and (
                 o.get("status") in ("new", "accepted", "held", "pending_new", "partially_filled")
-                or float(o.get("filled_qty") or 0) > 0
+                or _safe_float(o.get("filled_qty")) > 0
             )
         }
     except Exception as e:
@@ -407,6 +582,10 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
     now_t = now_ny.time()
 
     client = AlpacaClient()
+
+    # Immer zuerst geschlossene ORB15-Trades der letzten 5 Tage ins Journal synchronisieren
+    if not test_scan:
+        sync_orb_journal(client, dry_run=dry_run)
 
     if test_scan:
         ref_df = client.get_5m_bars("QQQ", tage=10)
@@ -429,17 +608,14 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
             print("  [ORB15] US-Börse geschlossen -> überspringe.")
             return
 
-        # 1. EOD-Glattstellung ab 15:50 NY (0 $ Overnight-Margin-Zins)
         if now_t >= dt_time(15, 50):
             schliesse_orb_eod(client, prefix, today_str, today_iso, dry_run=dry_run)
             return
 
-        # 2. Ab 12:00 NY unausgeführte Entry-Stop-Orders entfernen
         if now_t >= dt_time(12, 0):
             storniere_unausgefuehrte_orb_orders(client, prefix, today_str, dry_run=dry_run)
             return
 
-        # 3. Einstiegsfenster 09:45 - 10:15 NY (einmalig pro Tag)
         if not (dt_time(9, 45) <= now_t <= dt_time(10, 15)) and not dry_run:
             print("  [ORB15] Außerhalb Scan-Fenster (09:45–10:15 NY). Aktive Bracket-Orders laufen direkt bei Alpaca.")
             return
@@ -454,8 +630,8 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
         state = lade_state()
 
     acc = client.get_account()
-    equity = float(acc.get("equity") or 0.0)
-    bp = float(acc.get("buying_power") or 0.0)
+    equity = _safe_float(acc.get("equity"))
+    bp = _safe_float(acc.get("buying_power"))
     sat_equity = equity * SATELLITE_ALLOCATION
     risk_usd = sat_equity * RISIKO_1R
     max_pos_usd = sat_equity * MAX_POS_ANTEIL
@@ -467,7 +643,6 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
             return
         print("  [ORB15 TEST] Rechne Test-Stückzahlen trotzdem gegen den 20%-Satelliten-Topf durch.")
 
-    # Symbole des Quant-v8-Kerns schützen (keine Überschneidung!)
     offene_broker_syms = {p["symbol"] for p in client.get_positions()}
     if offene_broker_syms:
         print(f"  Geschützte Bestands-Positionen (v8-Kern): {', '.join(sorted(offene_broker_syms))}")
@@ -642,8 +817,12 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Nur simulieren, keine Orders an Alpaca senden")
     parser.add_argument("--test-scan", action="store_true", help="09:45-Scan sofort auf letztem Handelstag simulieren")
     parser.add_argument("--diagnose", action="store_true", help="Letzte 5 Handelstage inkl. Filter-Gründen prüfen")
+    parser.add_argument("--sync-journal", action="store_true", help="Geschlossene ORB15-Trades sofort ins Journal synchronisieren")
     args = parser.parse_args()
     if args.diagnose:
         diagnose_letzte_tage(5)
+    elif args.sync_journal:
+        cnt = sync_orb_journal(AlpacaClient(), dry_run=args.dry_run)
+        print(f"  [ORB15 JOURNAL] {cnt} abgeschlossene Trade(s) synchronisiert.")
     else:
         run_orb_satellite(dry_run=args.dry_run, test_scan=args.test_scan)
