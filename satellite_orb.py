@@ -13,6 +13,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
+
 # === KONFIGURATION (validiertes 3-Jahres-Setup: ORB15 Intraday) ===
 SATELLITE_ALLOCATION = 0.20   # 20 % der Konto-Equity für den aktiven Satelliten
 MAX_GLEICHZEITIG = 3          # Top-3 "Stocks in Play" pro Tag
@@ -33,6 +35,25 @@ ORB_UNIVERSUM = [
     "GOOGL", "NFLX", "COIN", "PLTR", "MSTR",
     "SHOP", "UBER", "CRWD", "PANW", "JPM",
 ]
+
+
+def sende_orb_discord(nachricht: str):
+    if not DISCORD_WEBHOOK_URL:
+        return
+    daten = json.dumps({"content": nachricht}).encode("utf-8")
+    req = urllib.request.Request(
+        DISCORD_WEBHOOK_URL,
+        data=daten,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "ORB15Satellite/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except Exception as e:
+        print(f"  [ORB15 Discord-Hinweis] {e}")
 
 
 class AlpacaClient:
@@ -264,21 +285,32 @@ def pruefe_kandidat(client: AlpacaClient, sym: str, today_date) -> dict | None:
     return cand
 
 
-def storniere_unausgefuehrte_orb_orders(client: AlpacaClient, prefix: str, dry_run: bool):
+def storniere_unausgefuehrte_orb_orders(client: AlpacaClient, prefix: str, today_str: str, dry_run: bool):
     offene = client.get_orders(status="open", nested=True)
-    count = 0
+    storniert = []
     for o in offene:
         cid = o.get("client_order_id") or ""
         if cid.startswith(prefix) and o.get("status") in ("new", "accepted", "held", "pending_new"):
             print(f"  [ORB15 12:00] Storniere unausgeführte Entry-Order: {o['symbol']} ({cid})")
             if not dry_run:
                 client.cancel_order(o["id"])
-            count += 1
-    if count == 0:
+            storniert.append(o["symbol"])
+
+    if not storniert:
         print("  [ORB15] Keine offenen Entry-Orders zum Stornieren.")
+        return
+
+    if not dry_run:
+        state = lade_state()
+        state["last_cancel_date"] = today_str
+        state["cancelled_symbols"] = storniert
+        speichere_state(state)
+        sende_orb_discord(
+            f"**[ORB15 12:00 NY]** {len(storniert)} unausgeführte Entry-Stop-Order(s) storniert: {', '.join(storniert)}"
+        )
 
 
-def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_iso: str, dry_run: bool):
+def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_str: str, today_iso: str, dry_run: bool):
     heute_orders = client.get_orders(status="all", after=today_iso, nested=True)
     orb_filled: dict[str, dict] = {}
     for o in heute_orders:
@@ -297,6 +329,7 @@ def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_iso: str, dry_run
 
     broker_pos = {p["symbol"]: p for p in client.get_positions()}
     open_orders = client.get_orders(status="open", nested=False)
+    geschlossen = []
 
     for sym, info in orb_filled.items():
         if sym not in broker_pos:
@@ -331,6 +364,16 @@ def schliesse_orb_eod(client: AlpacaClient, prefix: str, today_iso: str, dry_run
                 "time_in_force": "day",
                 "client_order_id": f"{prefix}_{sym}_EOD",
             })
+        geschlossen.append(f"{close_side.upper()} {close_qty}x {sym}")
+
+    if geschlossen and not dry_run:
+        state = lade_state()
+        state["last_eod_date"] = today_str
+        state["eod_closed"] = geschlossen
+        speichere_state(state)
+        sende_orb_discord(
+            "**[ORB15 EOD 15:50 NY]** Satelliten-Positionen glattgestellt: " + ", ".join(geschlossen)
+        )
 
 
 def get_active_orb_symbols() -> set[str]:
@@ -388,12 +431,12 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
 
         # 1. EOD-Glattstellung ab 15:50 NY (0 $ Overnight-Margin-Zins)
         if now_t >= dt_time(15, 50):
-            schliesse_orb_eod(client, prefix, today_iso, dry_run=dry_run)
+            schliesse_orb_eod(client, prefix, today_str, today_iso, dry_run=dry_run)
             return
 
         # 2. Ab 12:00 NY unausgeführte Entry-Stop-Orders entfernen
         if now_t >= dt_time(12, 0):
-            storniere_unausgefuehrte_orb_orders(client, prefix, dry_run=dry_run)
+            storniere_unausgefuehrte_orb_orders(client, prefix, today_str, dry_run=dry_run)
             return
 
         # 3. Einstiegsfenster 09:45 - 10:15 NY (einmalig pro Tag)
@@ -444,7 +487,10 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
     print(f"  Qualifizierte ORB15-Kandidaten ({today_str}): {len(kandidaten)}")
 
     platziert = 0
+    platzierte_orders = []
+    discord_zeilen = []
     sim_bp = bp if bp >= 500.0 else sat_equity
+
     for cand in kandidaten:
         if platziert >= MAX_GLEICHZEITIG:
             break
@@ -521,21 +567,48 @@ def run_orb_satellite(dry_run: bool = False, test_scan: bool = False):
             f"RVOL={cand['rvol']} SOT={cand['sot']} Score={cand['score']}"
         )
 
+        order_summary = {
+            "symbol": sym,
+            "side": side,
+            "qty": qty,
+            "type": order_type,
+            "entry": round(entry_ref, 2),
+            "sl": sl_px,
+            "tp": tp_px,
+            "rvol": cand["rvol"],
+            "sot": cand["sot"],
+            "score": cand["score"],
+        }
+
         if not dry_run:
             try:
                 client.submit_order(order_payload)
                 sim_bp -= qty * entry_ref
                 platziert += 1
+                platzierte_orders.append(order_summary)
+                discord_zeilen.append(
+                    f"• **{side} {qty}x {sym}** ({order_type.upper()}) | Entry: **{entry_ref:.2f} $** | "
+                    f"SL: **{sl_px:.2f} $** | TP: **{tp_px:.2f} $** (3R) | RVOL {cand['rvol']} / SOT {cand['sot']}"
+                )
             except Exception as e:
                 print(f"    FEHLER Order {sym}: {e}")
         else:
             sim_bp -= qty * entry_ref
             platziert += 1
+            platzierte_orders.append(order_summary)
 
     if not dry_run:
         state["last_scan_date"] = today_str
+        state["last_scan_ny"] = now_ny.strftime("%Y-%m-%d %H:%M:%S")
         state["last_placed"] = platziert
+        state["qualified_count"] = len(kandidaten)
+        state["orders"] = platzierte_orders
         speichere_state(state)
+
+        if discord_zeilen:
+            sende_orb_discord(
+                f"**[ORB15 INTRADAY SCAN {today_str} | 09:45 NY]**\n" + "\n".join(discord_zeilen)
+            )
 
     print(f"  [ORB15] Durchlauf beendet ({platziert} Bracket-Orders {'simuliert' if dry_run else 'gesendet'}).")
 
