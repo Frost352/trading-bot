@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<title>QUANT TERMINAL v8 ULTIMATE</title>
+<link rel="stylesheet" href="/terminal.css">
+</head>
+<body>
+
+<div id="err-banner"></div>
+
+<div class="topbar">
+  <div class="brand-wrap">
+    <div class="brand"><span class="brand-dot" id="live-dot"></span>QUANT TERMINAL v8 ULTIMATE</div>
+    <span id="top-ticker" class="ticker-badge">BTC/USD</span>
+    <span id="top-price" class="price-box pos">0.00 $</span>
+  </div>
+  <div class="clocks" id="world-clocks"></div>
+  <div class="right-controls">
+    <span id="ws-badge" class="ws-badge">WS: INIT</span>
+    <button class="theme-btn" onclick="toggleSound()" id="sound-label">Ping: AUS</button>
+    <button class="theme-btn" onclick="cycleTheme()" id="theme-label">Theme: Amber</button>
+    <button class="live-btn" onclick="toggleLive()" id="live-pill">LIVE • 3s</button>
+  </div>
+</div>
+
+<div class="cmd-bar">
+  <div class="cmd-left">
+    <div class="cmd-input-wrap">
+      <span class="cmd-prompt">&gt;</span>
+      <input id="cmd-input" class="cmd-input" type="text" placeholder="TSLA, ALERT QQQ 515, WHALE 250K, QUAD, UNPIN" autocomplete="off"/>
+    </div>
+    <button class="act-btn primary" onclick="openOrderModal()">F10 ORDER</button>
+    <button class="act-btn" id="btn-run-v8" onclick="runBotAction('v8')">RUN v8</button>
+    <button class="act-btn" id="btn-orb-diag" onclick="runBotAction('orb_diag')">ORB DIAG</button>
+  </div>
+  <div class="asset-tabs" id="asset-tabs"></div>
+</div>
+
+<div class="session-bar">
+  <span style="font-weight:800;color:var(--accent);">80% V8 / 20% ORB15 (MEZ):</span>
+  <div class="timeline-track">
+    <div class="sess-seg" id="seg-asia" style="width:33.33%">02:00 ASIEN</div>
+    <div class="sess-seg" id="seg-eu" style="width:22.92%">10:00 EUROPA / PRE</div>
+    <div class="sess-seg" id="seg-us" style="width:27.08%">15:30 US-OPEN • 15:45 ORB15</div>
+    <div class="sess-seg" id="seg-after" style="width:16.67%">22:00 AFTER</div>
+    <div class="sess-needle" id="sess-needle" style="left:0%"></div>
+  </div>
+  <span id="session-countdown" class="gld" style="font-weight:800;white-space:nowrap;">Berechne...</span>
+</div>
+
+<div class="kpi-strip" id="kpi-strip"></div>
+
+<div class="workspace">
+  <div class="main-area">
+    <div class="panel">
+      <div class="p-head"><span>1) SIGNAL • WAND LIVE</span><span class="p-tag" id="p1-badge">SCAN</span></div>
+      <div class="p-body" id="panel-1"></div>
+    </div>
+
+    <div class="panel chart-panel">
+      <div class="p-head">
+        <span id="p2-title">2) CHART • ORB15-BOX • VWAP • WHALE-BUBBLES</span>
+        <div>
+          <button class="tf-btn" id="tf-quad" onclick="toggleQuad()">2×2</button>
+          <button class="tf-btn active" id="tf-5m" onclick="setTf('5m')">5M</button>
+          <button class="tf-btn" id="tf-15m" onclick="setTf('15m')">15M</button>
+          <button class="tf-btn" id="tf-1h" onclick="setTf('1h')">1H</button>
+          <button class="tf-btn" id="tf-4h" onclick="setTf('4h')">4H</button>
+        </div>
+      </div>
+      <div class="p-body" style="padding:2px;position:relative;overflow:hidden;">
+        <div class="chart-tooltip" id="chart-hover">Shift+Klick=Alarm • Rechtsklick=SL-Ticket • Rad=Zoom</div>
+        <canvas id="mainChart"></canvas>
+        <div class="quad-grid" id="quadGrid">
+          <div class="quad-cell" onclick="quadSelect('QQQ')"><canvas id="qChart0"></canvas></div>
+          <div class="quad-cell" onclick="quadSelect('DIA')"><canvas id="qChart1"></canvas></div>
+          <div class="quad-cell" onclick="quadSelect('IBIT')"><canvas id="qChart2"></canvas></div>
+          <div class="quad-cell" onclick="quadSelect('GLD')"><canvas id="qChart3"></canvas></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>3) FOOTPRINT • BID × ASK</span><span class="p-tag" id="p3-poc">POC</span></div>
+      <div class="p-body" id="panel-3"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>4) POSITION • ORDERS • ALARME</span><span class="p-tag" id="p4-sl">80/20</span></div>
+      <div class="p-body" id="panel-4"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>5) WAND-STATUS • LIQUIDITÄT</span><span class="p-tag" id="p5-count">ZONEN</span></div>
+      <div class="p-body" id="panel-5"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head">
+        <span>6) SPARKLINES &amp; <span id="p6-mode-lbl">EQUITY</span></span>
+        <div class="radar-filters">
+          <button class="rf-btn active" id="p6-eq" onclick="setPanel6Mode('EQ')">EQ</button>
+          <button class="rf-btn" id="p6-dd" onclick="setPanel6Mode('DD')">DD</button>
+        </div>
+      </div>
+      <div class="p-body" id="panel-6"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head">
+        <span>7) FOKUS • JOURNAL • 80/20 STATS</span>
+        <div class="radar-filters">
+          <button class="rf-btn active" id="p7-jrn" onclick="setPanel7Tab('JRN')">FOKUS</button>
+          <button class="rf-btn" id="p7-st" onclick="setPanel7Tab('STATS')">STATS</button>
+        </div>
+      </div>
+      <div class="p-body" id="panel-7"></div>
+    </div>
+  </div>
+
+  <div class="bottom-area">
+    <div class="panel">
+      <div class="p-head">
+        <span>8) QUANT-v8 &amp; 23-TICKER ORB15</span>
+        <div class="radar-filters">
+          <button class="rf-btn active" id="rf-all" onclick="setRadarFilter('ALL')">ALLE</button>
+          <button class="rf-btn" id="rf-sig" onclick="setRadarFilter('SIG')">SIG</button>
+          <button class="rf-btn" id="rf-lng" onclick="setRadarFilter('LONG')">LONG</button>
+          <button class="rf-btn" id="rf-orb" onclick="setRadarFilter('ORB15')">ORB15 (23)</button>
+        </div>
+      </div>
+      <div class="p-body" id="panel-8"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>9) TREIBER • MOMENTUM</span><span class="p-tag" id="p9-score">0/100</span></div>
+      <div class="p-body" id="panel-9"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head"><span>10) L2-ORDERBUCH • DERIVATE</span><span class="p-tag" id="p10-tag">LIVE</span></div>
+      <div class="p-body" id="panel-10"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head">
+        <span>11) MAKRO • CLUSTER</span>
+        <div class="radar-filters">
+          <button class="rf-btn active" id="p11-mk" onclick="setPanel11Tab('MAKRO')">MAKRO</button>
+          <button class="rf-btn" id="p11-cl" onclick="setPanel11Tab('CLUSTER')">CLUSTER</button>
+        </div>
+      </div>
+      <div class="p-body" id="panel-11"></div>
+    </div>
+
+    <div class="panel">
+      <div class="p-head">
+        <span>12) WHALE-RADAR • NEWS • BOT</span>
+        <div class="radar-filters">
+          <button class="rf-btn active" id="ev-log" onclick="setEventTab('LOG')">WHALE/EV</button>
+          <button class="rf-btn" id="ev-news" onclick="setEventTab('NEWS')">NEWS</button>
+          <button class="rf-btn" id="ev-bot" onclick="setEventTab('BOT')">BOT</button>
+        </div>
+      </div>
+      <div class="p-body" id="panel-12"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="orderModal">
+  <div class="modal-box">
+    <div class="p-head"><span>F10 • QUICK-BRACKET-TICKET (ALPACA PAPER)</span><button class="x-btn" onclick="closeOrderModal()">×</button></div>
+    <div class="modal-body">
+      <div class="form-row">
+        <div class="fld"><label>Symbol (US-Aktie / ETF)</label><input id="ord-sym" type="text" value="QQQ" oninput="recalcBracket()"/></div>
+        <div class="fld"><label>Richtung</label><select id="ord-side" onchange="recalcBracket()"><option value="LONG">LONG (BUY)</option><option value="SHORT">SHORT (SELL)</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="fld"><label>Order-Typ</label><select id="ord-type" onchange="recalcBracket()"><option value="market">MARKET</option><option value="stop">STOP-ENTRY</option></select></div>
+        <div class="fld"><label>Risiko (% vom ORB15-Topf)</label><input id="ord-risk" type="number" step="0.25" value="1.0" oninput="recalcBracket()"/></div>
+      </div>
+      <div class="form-row">
+        <div class="fld"><label>Entry-Referenz ($)</label><input id="ord-entry" type="number" step="0.01" oninput="recalcBracket()"/></div>
+        <div class="fld"><label>Stop-Loss ($)</label><input id="ord-sl" type="number" step="0.01" oninput="recalcBracket()"/></div>
+      </div>
+      <div class="form-row">
+        <div class="fld"><label>Take-Profit (R-Faktor)</label><input id="ord-rmult" type="number" step="0.5" value="3.0" oninput="recalcBracket()"/></div>
+        <div class="fld"><label>Ziel-TP ($)</label><input id="ord-tp" type="number" step="0.01" readonly/></div>
+      </div>
+      <div class="calc-box" id="ord-preview">Berechne Stückzahl...</div>
+      <div style="display:flex;gap:6px;justify-content:flex-end;">
+        <button class="act-btn" onclick="closeOrderModal()">Abbrechen</button>
+        <button class="act-btn primary" onclick="submitBracketOrder()">BRACKET SENDEN</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="fkey-bar">
+  <div style="display:flex;gap:7px;">
+    <div class="fkey"><span>F1</span>HILFE</div>
+    <div class="fkey"><span>F2</span>EMA</div>
+    <div class="fkey"><span>F3</span>MARKT</div>
+    <div class="fkey"><span>F4</span>TF</div>
+    <div class="fkey"><span>F5</span>CMD</div>
+    <div class="fkey"><span>F6</span>2×2</div>
+    <div class="fkey"><span>F7</span>THEME</div>
+    <div class="fkey"><span>F8</span>PING</div>
+    <div class="fkey"><span>F10</span>ORDER</div>
+    <div class="fkey"><span>F11</span>FULL</div>
+  </div>
+  <div class="mut" id="stand-info"></div>
+</div>
+
+<script>
+  window.__INITIAL_DATA__ = "__DATA_JSON__";
+  window.__ALPACA_KEY__ = "__ALPACA_KEY__";
+  window.__ALPACA_SECRET__ = "__ALPACA_SECRET__";
+</script>
+<script src="/terminal.js"></script>
+</body>
+</html>
