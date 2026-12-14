@@ -682,7 +682,7 @@ def sync_git_im_hintergrund():
     def _w():
         try:
             res = subprocess.run(
-                ["git", "fetch", "origin", "bot-state"],
+                ["git", "fetch", "origin", "+refs/heads/bot-state:refs/remotes/origin/bot-state"],
                 capture_output=True, text=True, timeout=10, check=False,
             )
             if res.returncode != 0:

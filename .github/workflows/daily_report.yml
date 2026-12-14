@@ -16,7 +16,7 @@ jobs:
 
       - name: Bot-State von bot-state Branch laden
         run: |
-          git fetch origin bot-state 2>/dev/null || true
+          git fetch origin +refs/heads/bot-state:refs/remotes/origin/bot-state 2>/dev/null || true
           if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
             for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json orb_state.json; do
               if git cat-file -e "origin/bot-state:$f" 2>/dev/null; then
