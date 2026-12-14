@@ -80,6 +80,8 @@ _HIST_CACHE: dict = {"ts": 0.0, "makro": None, "bars": {}}
 _SLOW_CACHE: dict = {"ts": 0.0, "news": [], "equity_hist": [], "equity_quelle": "Journal", "crypto_derivs": {}}
 _ORB_SCAN_LOCK = threading.Lock()
 _ORB_SCAN_CACHE: dict = {"ts": 0.0, "date": "-", "status": "Lädt 23 Ticker...", "rows": []}
+_PREMKT_LOCK = threading.Lock()
+_PREMKT_CACHE: dict = {"ts": 0.0, "stand": "-", "status": "Lädt Pre-Market...", "rows": [], "by_sym": {}}
 _ALERTS_LOCK = threading.Lock()
 _ALERT_SEQ: int = 0
 _CUSTOM_EVENTS: list[dict] = []
@@ -419,6 +421,159 @@ def _orb_scanner_loop():
         _, us_open, _ = aktuelle_us_session()
         time.sleep(60.0 if us_open else 240.0)
 
+_EARN_KW = ("EARNINGS", "EPS", "QUARTERLY RESULTS", "REVENUE BEAT", "REVENUE MISS", "GUIDANCE", "Q1 ", "Q2 ", "Q3 ", "Q4 ")
+_RATE_KW = ("UPGRADE", "DOWNGRADE", "PRICE TARGET", "INITIATES", "OVERWEIGHT", "UNDERWEIGHT", "OUTPERFORM")
+
+
+def _aktualisiere_premarket_radar():
+    if not (ALPACA_KEY and ALPACA_SECRET):
+        with _PREMKT_LOCK:
+            _PREMKT_CACHE["status"] = "Alpaca Keys fehlen"
+        return
+
+    headers = _alpaca_headers()
+    syms_csv = ",".join(ORB_23_UNIVERSUM)
+    jetzt_ny = datetime.now(ZoneInfo("America/New_York"))
+    heute_ny = jetzt_ny.date()
+
+    try:
+        snap = _http_json(
+            f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={syms_csv}&feed=sip",
+            headers=headers,
+            timeout=8.0,
+        )
+    except Exception as e:
+        with _PREMKT_LOCK:
+            _PREMKT_CACHE["status"] = f"Snap-Fehler: {str(e)[:26]}"
+        return
+
+    # Pre-Market 5m-Bars ab 04:00 NY-Zeit für PM-Volumen, PMH und PML
+    pm_stats: dict[str, dict] = {}
+    try:
+        pm_start_utc = datetime(heute_ny.year, heute_ny.month, heute_ny.day, 4, 0, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+        pm_end_utc = datetime(heute_ny.year, heute_ny.month, heute_ny.day, 9, 30, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+        params = urllib.parse.urlencode({
+            "symbols": syms_csv,
+            "timeframe": "5Min",
+            "start": pm_start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end": pm_end_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "limit": "10000",
+            "adjustment": "all",
+            "feed": "sip",
+        })
+        bars_res = _http_json(f"https://data.alpaca.markets/v2/stocks/bars?{params}", headers=headers, timeout=8.0)
+        for sym, b_list in (bars_res.get("bars") or {}).items():
+            if not b_list:
+                continue
+            pm_vol = sum(float(b.get("v", 0.0) or 0.0) for b in b_list)
+            pmh = max(float(b.get("h", 0.0) or 0.0) for b in b_list)
+            pml = min(float(b.get("l", 0.0) or 0.0) for b in b_list if float(b.get("l", 0.0) or 0.0) > 0)
+            pm_stats[sym] = {"pm_vol": int(pm_vol), "pmh": round(pmh, 2), "pml": round(pml, 2)}
+    except Exception:
+        pass
+
+    # Frische News / Earnings der letzten 18 Stunden für alle 23 Ticker
+    news_by_sym: dict[str, dict] = {}
+    try:
+        since_iso = (datetime.now(timezone.utc) - timedelta(hours=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        n_params = urllib.parse.urlencode({"symbols": syms_csv, "start": since_iso, "limit": "50"})
+        n_items = (_http_json(f"https://data.alpaca.markets/v1beta1/news?{n_params}", headers=headers, timeout=6.0)).get("news") or []
+        for it in n_items:
+            hl = str(it.get("headline", "")).strip()
+            hl_up = hl.upper()
+            tag = "EARN" if any(k in hl_up for k in _EARN_KW) else ("RATE" if any(k in hl_up for k in _RATE_KW) else "NEWS")
+            prio = 3 if tag == "EARN" else (2 if tag == "RATE" else 1)
+            for s in (it.get("symbols") or []):
+                s_up = str(s).upper()
+                if s_up not in ORB_23_UNIVERSUM:
+                    continue
+                cur = news_by_sym.get(s_up)
+                if cur is None:
+                    news_by_sym[s_up] = {"count": 1, "tag": tag, "prio": prio, "headline": hl}
+                else:
+                    cur["count"] += 1
+                    if prio > cur["prio"]:
+                        cur["tag"], cur["prio"], cur["headline"] = tag, prio, hl
+    except Exception:
+        pass
+
+    rows, by_sym = [], {}
+    for sym in ORB_23_UNIVERSUM:
+        item = snap.get(sym) or {}
+        prev_b = item.get("prevDailyBar") or {}
+        day_b = item.get("dailyBar") or {}
+        tr = item.get("latestTrade") or {}
+        q = item.get("latestQuote") or {}
+
+        prev_c = float(prev_b.get("c", 0.0) or 0.0)
+        bid, ask = float(q.get("bp", 0.0) or 0.0), float(q.get("ap", 0.0) or 0.0)
+        last_p = float(tr.get("p", 0.0) or 0.0) or float(day_b.get("c", 0.0) or 0.0)
+        px = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0 and ((ask - bid) / bid) < 0.015 and jetzt_ny.time() < dt_time(9, 30)) else round(last_p, 2)
+        if prev_c <= 0 or px <= 0:
+            continue
+
+        gap_pct = round(((px - prev_c) / prev_c) * 100.0, 2)
+        spread_pct = round(((ask - bid) / bid) * 100.0, 2) if (bid > 0 and ask > 0) else 0.0
+        pm = pm_stats.get(sym) or {}
+        pm_vol = int(pm.get("pm_vol", 0))
+        pmh = pm.get("pmh")
+        pml = pm.get("pml")
+
+        ninfo = news_by_sym.get(sym) or {"count": 0, "tag": "-", "prio": 0, "headline": ""}
+        cat_tag = ninfo["tag"]
+        abs_gap = abs(gap_pct)
+
+        if cat_tag == "EARN":
+            status, rank = "EARN ⚠", 0
+        elif abs_gap >= 1.50 or (abs_gap >= 0.80 and ninfo["count"] > 0) or (abs_gap >= 0.80 and pm_vol >= 250_000):
+            status, rank = "IN PLAY!", 1
+        elif abs_gap >= 1.00:
+            status, rank = "GAP", 2
+        elif ninfo["count"] > 0:
+            status, rank = "NEWS", 3
+        else:
+            status, rank = "RUHIG", 4
+
+        row = {
+            "sym": sym,
+            "px": px,
+            "prev_c": round(prev_c, 2),
+            "gap_pct": gap_pct,
+            "spread_pct": spread_pct,
+            "pm_vol": pm_vol,
+            "pmh": pmh,
+            "pml": pml,
+            "cat": cat_tag,
+            "news_n": ninfo["count"],
+            "headline": ninfo["headline"],
+            "status": status,
+            "rank": rank,
+        }
+        rows.append(row)
+        by_sym[sym] = row
+
+    rows.sort(key=lambda r: (r["rank"], -abs(r["gap_pct"])))
+    in_play_n = sum(1 for r in rows if r["status"] in ("IN PLAY!", "EARN ⚠"))
+    stand_de = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%H:%M")
+
+    with _PREMKT_LOCK:
+        _PREMKT_CACHE.update({
+            "ts": time.time(),
+            "stand": stand_de,
+            "status": f"{in_play_n} IN PLAY / {len(rows)} OK",
+            "rows": rows,
+            "by_sym": by_sym,
+        })
+
+
+def _premarket_radar_loop():
+    while True:
+        try:
+            _aktualisiere_premarket_radar()
+        except Exception:
+            pass
+        aktiv, _, _ = aktuelle_us_session()
+        time.sleep(60.0 if aktiv else 240.0)
 
 def ema(values, n: int) -> pd.Series:
     return pd.Series(values).ewm(span=n, adjust=False).mean()
@@ -1130,6 +1285,13 @@ def lade_terminal_daten() -> dict:
     makro_info, bars_map = hole_historische_basis()
     dxy_info = makro_info["dxy"]
     slow_feeds = hole_slow_feeds()
+    with _PREMKT_LOCK:
+        premkt_copy = {
+            "stand": _PREMKT_CACHE["stand"],
+            "status": _PREMKT_CACHE["status"],
+            "rows": list(_PREMKT_CACHE["rows"]),
+        }
+        premkt_by_sym = dict(_PREMKT_CACHE["by_sym"])
     live_kurse, live_spreads = hole_live_kurse_und_spreads(us_hauptboerse)
 
     pruefe_preis_alarme(live_kurse)
@@ -1360,7 +1522,8 @@ def lade_terminal_daten() -> dict:
         maerkte_payload[sym] = {
             "symbol": sym, "sektor": cfg["sektor"], "is_crypto": cfg["is_crypto"], "kurs": round(kurs, 2),
             "spread_pct": spread_pct, "spread_ok": spread_ok, "poc": round(poc, 2), "val": round(val, 2), "vah": round(vah, 2),
-            "vwap": b_data.get("vwap"), "orb_box": b_data.get("orb_box"), "pdh": qd.get("pdh"), "pdl": qd.get("pdl"),
+            "vwap": b_data.get("vwap"), "orb_box": b_data.get("orb_box"), "pdh": qd.get("pdh"), "pdl": qd.get("pdl"),"pmh": (premkt_by_sym.get(sym) or {}).get("pmh"),
+"pml": (premkt_by_sym.get(sym) or {}).get("pml")
             "delta": round(delta, 1), "rel_vol": round(rel_vol, 2), "ema9": round(float(b_data["e9"].iloc[-1]), 2), "ema21": round(float(b_data["e21"].iloc[-1]), 2),
             "daily_trend_ok": daily_trend_ok, "rsi": round(float(b_data["r14"].iloc[-1]), 1),
             "chg_1h": round(chg_1h, 2), "chg_4h": round(chg_4h, 2), "chg_24h": round(chg_24h, 2),
@@ -1407,6 +1570,7 @@ def lade_terminal_daten() -> dict:
         "orb15_topf_usd": orb15_topf_usd,
         "orb15_state": orb15_state,
         "orb15_scanner": orb_scan_copy,
+        "premarket_radar": premkt_copy,
         "orb_geschuetzte_symbole": sorted(orb_geschuetzt),
         "cluster_risiko": cluster_risiko,
         "gesamt_pnl": gesamt_pnl,
@@ -1660,7 +1824,7 @@ def starte_live_server():
     _aktualisiere_live_snapshot()
     threading.Thread(target=_background_refresh_loop, daemon=True).start()
     threading.Thread(target=_orb_scanner_loop, daemon=True).start()
-
+    threading.Thread(target=_premarket_radar_loop, daemon=True).start()
     print(f"QUANT TERMINAL v8 ULTIMATE läuft auf {url} ...")
     server = ThreadingHTTPServer((HOST, PORT), LiveTerminalHandler)
     threading.Timer(0.8, lambda: webbrowser.open(url)).start()

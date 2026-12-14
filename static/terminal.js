@@ -90,7 +90,17 @@ async function quickAlert(sym, price, ev) {
 function setTf(tf) { activeTf = tf; panOffset = 0; ['5m','15m','1h','4h'].forEach(k => document.getElementById('tf-'+k).classList.toggle('active', k===tf)); savePrefs(); hoverIdx = -1; renderActiveChartView(); }
 function toggleQuad() { quadMode = !quadMode; document.getElementById('tf-quad').classList.toggle('active', quadMode); document.getElementById('mainChart').style.display = quadMode?'none':'block'; document.getElementById('chart-hover').style.display = quadMode?'none':'block'; document.getElementById('quadGrid').style.display = quadMode?'grid':'none'; renderActiveChartView(); }
 function quadSelect(sym) { if (DATA.maerkte[sym]) { activeSym = sym; panOffset = 0; if (quadMode) toggleQuad(); renderAll(); } }
-function setRadarFilter(f) { radarFilter = f; ['all','sig','lng','orb'].forEach(id => document.getElementById('rf-'+id).classList.remove('active')); document.getElementById({ALL:'rf-all',SIG:'rf-sig',LONG:'rf-lng',ORB15:'rf-orb'}[f]).classList.add('active'); savePrefs(); renderAll(); }
+function setRadarFilter(f) {
+  radarFilter = f;
+  ['all','sig','lng','orb','pm'].forEach(id => {
+    const el = document.getElementById('rf-' + id);
+    if (el) el.classList.remove('active');
+  });
+  const btn = document.getElementById({ ALL:'rf-all', SIG:'rf-sig', LONG:'rf-lng', ORB15:'rf-orb', PREMKT:'rf-pm' }[f]);
+  if (btn) btn.classList.add('active');
+  savePrefs();
+  renderAll();
+}
 function setEventTab(tab) { eventTab = tab; ['log','news','bot'].forEach(id => document.getElementById('ev-'+id).classList.toggle('active', id===tab.toLowerCase())); savePrefs(); renderAll(); }
 function setPanel7Tab(tab) { panel7Tab = tab; document.getElementById('p7-jrn').classList.toggle('active', tab==='JRN'); document.getElementById('p7-st').classList.toggle('active', tab==='STATS'); savePrefs(); renderAll(); }
 function setPanel11Tab(tab) { panel11Tab = tab; document.getElementById('p11-mk').classList.toggle('active', tab==='MAKRO'); document.getElementById('p11-cl').classList.toggle('active', tab==='CLUSTER'); savePrefs(); renderAll(); }
@@ -443,6 +453,7 @@ async function handleCommand(raw) {
   if (cmd === 'STATS') { setPanel7Tab('STATS'); return; }
   if (cmd === 'CLUSTER') { setPanel11Tab('CLUSTER'); return; }
   if (cmd === 'ORB15') { setRadarFilter('ORB15'); return; }
+  if (cmd === 'PREMKT' || cmd === 'PM') { setRadarFilter('PREMKT'); return; }
   if (cmd === 'HELP' || cmd === 'F1') {
     alert('Befehle & Chart-Shortcuts:\n• Shift + Klick im Chart = Preis-Alarm auf geklicktem Kurs\n• Rechtsklick im Chart = F10-Bracket-Ticket mit geklicktem Stop-Loss\n• Ticker (on-the-fly): TSLA, PLTR, AMD, MSTR, QQQ, DIA, IBIT, GLD, BTC\n• Wal-Filter: WHALE 50K / 100K / 250K / 500K | UNPIN\n• Alarm: ALERT QQQ 515.5 | DELALERT QQQ | ALERTS CLEAR\n• Ansicht: 5M/15M/1H/4H, QUAD, EQ, DD, CLUSTER, STATS, ORB15, NEWS, BOT');
     return;
@@ -579,6 +590,10 @@ function renderChart(m) {
   if (m.vwap) levels.push({p:m.vwap, col:t.mag, lbl:`VWAP ${fmt(m.vwap)}`});
   if (m.pdh) levels.push({p:m.pdh, col:'rgba(148,163,184,0.45)', lbl:'PDH'});
   if (m.pdl) levels.push({p:m.pdl, col:'rgba(148,163,184,0.45)', lbl:'PDL'});
+  if (activeTf === '5m' || activeTf === '15m') {
+    if (m.pmh) levels.push({p:m.pmh, col:'rgba(56,189,248,0.65)', lbl:`PMH ${fmt(m.pmh)}`});
+    if (m.pml) levels.push({p:m.pml, col:'rgba(56,189,248,0.65)', lbl:`PML ${fmt(m.pml)}`});
+  }
   if (m.avg_entry) levels.push({p:m.avg_entry, col:t.cyan, lbl:'V8 ENTRY'});
   if (m.min_sl) levels.push({p:m.min_sl, col:t.red, lbl:`CAT-SL -${m.q2_cat_sl_pct??6}%`});
   if (m.orb_order) {
@@ -945,7 +960,28 @@ const bPos = DATA.broker_positionen || [], bOrd = DATA.broker_open_orders || [],
     document.getElementById('panel-8').innerHTML = rad.length===0 ? '<div class="mut">Keine Treffer.</div>'
       : `<table><tr><th>Markt / Engine</th><th>Status</th><th>D1-Diagnose</th></tr>${rad.map(r=>`<tr class="clickable" style="${r.symbol===activeSym?'background:var(--accent-soft)':(r.badge==='SIGNAL!'?'background:rgba(251,191,36,0.09)':'')}" onclick="loadAndSelectSymbol('${r.symbol}')" title="${r.full_info}"><td style="font-weight:800;color:${DATA.maerkte[r.symbol]?'var(--cyan)':'var(--text)'};white-space:nowrap">${r.symbol} <span class="mut" style="font-size:7.8px">${r.strategie.replace('_LONG','')}</span></td><td><span class="${r.cls}">${r.badge}</span></td><td class="mut" style="font-size:8.6px">${r.info}</td></tr>`).join('')}</table>`;
   }
-
+} else if (radarFilter === 'PREMKT') {
+    const pm = DATA.premarket_radar || { stand: '-', status: 'Lädt...', rows: [] };
+    const fmtVol = v => v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : (v >= 1e3 ? Math.round(v / 1e3) + 'k' : (v > 0 ? String(v) : '-'));
+    document.getElementById('panel-8').innerHTML = `
+      <div class="kv" style="margin-bottom:3px;"><span class="mut">PRE-MKT &amp; KATALYSATOR (${pm.stand}) • Hover=News • Klick=Chart</span><span class="gld" style="font-weight:800">${pm.status}</span></div>
+      <table><tr><th>Sym</th><th>Gap%</th><th>Preis</th><th>PM-Vol</th><th>Kat.</th><th>Status</th></tr>
+        ${(pm.rows||[]).map(r => {
+          const tip = [
+            r.pmh && r.pml ? `PMH ${fmt(r.pmh)} / PML ${fmt(r.pml)} | Spread ${fmt(r.spread_pct)}%` : `Spread ${fmt(r.spread_pct)}%`,
+            r.headline ? `News (${r.news_n}): ${r.headline}` : 'Keine frischen News (18h)'
+          ].join(' — ').replace(/"/g, '&quot;');
+          const stCls = r.status === 'EARN ⚠' ? 'pill-warn' : (r.status === 'IN PLAY!' ? 'pill-gold' : (r.status === 'GAP' || r.status === 'NEWS' ? 'pill-info' : 'mut'));
+          const catCls = r.cat === 'EARN' ? 'neg' : (r.cat === 'RATE' ? 'gld' : (r.cat === 'NEWS' ? 'acc' : 'mut'));
+          const bg = r.status === 'EARN ⚠' ? 'background:rgba(244,63,94,0.10)' : (r.status === 'IN PLAY!' ? 'background:rgba(251,191,36,0.10)' : '');
+          return `<tr class="clickable" style="${bg}" title="${tip}" onclick="loadAndSelectSymbol('${r.sym}')">
+            <td style="font-weight:800;color:${DATA.maerkte[r.sym]?'var(--cyan)':'var(--text)'}">${r.sym}</td>
+            <td class="${r.gap_pct>=0?'pos':'neg'}" style="font-weight:800">${r.gap_pct>=0?'+':''}${fmt(r.gap_pct,2)}%</td>
+            <td>${fmt(r.px)}</td>
+            <td class="mut">${fmtVol(r.pm_vol)}</td>
+            <td class="${catCls}" style="font-weight:800">${r.cat}${r.news_n>1?'('+r.news_n+')':''}</td>
+            <td><span class="${stCls}">${r.status}</span></td></tr>`;
+        }).join('')}</table>`;
   document.getElementById('p9-score').textContent = `${m.treiber_score||0}/100`;
   document.getElementById('panel-9').innerHTML = `
     <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">
