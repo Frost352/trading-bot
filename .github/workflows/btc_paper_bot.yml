@@ -1,0 +1,61 @@
+name: BTC Paper Bot 24/7 (Core-Duo)
+
+on:
+  schedule:
+    - cron: '5 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-btc-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Code von main auschecken
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Pakete installieren
+        run: pip install pandas numpy python-dotenv
+
+      - name: BTC State von bot-state laden
+        run: |
+          git fetch origin +refs/heads/bot-state:refs/remotes/origin/bot-state 2>/dev/null || true
+          for f in btc_state.json btc_journal.csv; do
+            git show "origin/bot-state:$f" > "$f" 2>/dev/null || rm -f "$f"
+          done
+
+      - name: BTC Paper-Bot ausführen
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python btc_paper_bot.py
+
+      - name: BTC State auf bot-state sichern
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            git fetch origin +refs/heads/bot-state:refs/remotes/origin/bot-state 2>/dev/null || true
+            git worktree remove -f /tmp/btc-state 2>/dev/null || true
+            rm -rf /tmp/btc-state
+            if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
+              git worktree add -B bot-state /tmp/btc-state origin/bot-state
+            else
+              git worktree add --orphan -b bot-state /tmp/btc-state
+            fi
+            for f in btc_state.json btc_journal.csv; do
+              [ -f "$f" ] && cp "$f" "/tmp/btc-state/$f"
+            done
+            (
+              cd /tmp/btc-state
+              git add -A
+              git diff --cached --quiet || git commit -m "chore: sync btc paper state"
+              git push origin HEAD:bot-state
+            ) && break
+            sleep 3
+          done
