@@ -1,0 +1,57 @@
+name: Weekly Slippage Audit & Cloud Watchdog
+
+on:
+  schedule:
+    # Watchdog: Mo-Fr alle 30 Min zwischen 13:00 und 21:30 UTC (deckt 09:35-16:10 NY ganzjährig ab)
+    - cron: '*/30 13-21 * * 1-5'
+    # Wochen-Audit: Freitag 16:15 NY (20:15 UTC Sommerzeit / 21:15 UTC Winterzeit)
+    - cron: '15 20 * * 5'
+    - cron: '15 21 * * 5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modus für manuellen Test'
+        required: true
+        default: 'weekly'
+        type: choice
+        options:
+          - weekly
+          - watchdog
+
+jobs:
+  audit-and-watchdog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bot-State von bot-state Branch laden
+        run: |
+          git fetch origin bot-state --depth=1 2>/dev/null || true
+          if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
+            for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json orb_state.json; do
+              if git cat-file -e "origin/bot-state:$f" 2>/dev/null; then
+                git show "origin/bot-state:$f" > "$f"
+              fi
+            done
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install python-dotenv pandas
+
+      - name: Run Audit / Watchdog
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python weekly_audit.py --mode "${{ inputs.mode }}"
+          elif [ "${{ github.event.schedule }}" = "15 20 * * 5" ] || [ "${{ github.event.schedule }}" = "15 21 * * 5" ]; then
+            python weekly_audit.py --mode weekly --ny-guard
+          else
+            python weekly_audit.py --mode watchdog --ny-guard --max-age-min 30
+          fi
