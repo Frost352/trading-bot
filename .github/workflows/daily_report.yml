@@ -1,0 +1,34 @@
+name: Daily Discord Evening Report (22:05 MEZ)
+
+on:
+  schedule:
+    # 16:05 NY-Zeit = 20:05 UTC (US-Sommerzeit) oder 21:05 UTC (US-Winterzeit).
+    # Der --ny-close-guard im Skript sorgt dafür, dass immer genau 1x um 16:05 NY gesendet wird.
+    - cron: '5 20 * * 1-5'
+    - cron: '5 21 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  send-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install python-dotenv pandas
+
+      - name: Run 22:05 Discord Evening Report
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python daily_report.py --ny-close-guard
+          else
+            python daily_report.py
+          fi
