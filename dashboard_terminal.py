@@ -119,9 +119,18 @@ def _http_json(url: str, headers: dict | None = None, method: str = "GET", paylo
     if data is not None and "Content-Type" not in hdrs:
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            msg = json.loads(err_body).get("message") or err_body
+        except Exception:
+            msg = err_body or str(e)
+        raise RuntimeError(f"HTTP {e.code}: {msg}") from e
 
 
 def _alpaca_headers() -> dict:
@@ -507,6 +516,9 @@ def aktuelle_us_session() -> tuple[bool, bool, str]:
     return True, False, "Asien Overnight (02:00–10:00)"
 
 
+STATE_DATEIEN = ("alpaca_account.json", "alpaca_journal.csv", "bot_telemetry.json", "orb_state.json")
+
+
 def sync_git_im_hintergrund():
     if time.time() - _GIT_SYNC["ts"] < 60.0:
         return
@@ -514,8 +526,32 @@ def sync_git_im_hintergrund():
 
     def _w():
         try:
-            res = subprocess.run(["git", "pull", "--ff-only"], capture_output=True, text=True, timeout=8, check=False)
-            _GIT_SYNC["status"] = "Cloud Sync OK" if res.returncode == 0 else "Lokal aktiv"
+            res = subprocess.run(
+                ["git", "fetch", "origin", "bot-state"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if res.returncode != 0:
+                _GIT_SYNC["status"] = "Lokal aktiv"
+                return
+            for fname in STATE_DATEIEN:
+                show = subprocess.run(
+                    ["git", "show", f"origin/bot-state:{fname}"],
+                    capture_output=True, timeout=6, check=False,
+                )
+                if show.returncode == 0 and show.stdout:
+                    alt = b""
+                    if os.path.exists(fname):
+                        try:
+                            with open(fname, "rb") as f:
+                                alt = f.read()
+                        except Exception:
+                            alt = b""
+                    if show.stdout != alt:
+                        tmp_path = f"{fname}.sync.tmp"
+                        with open(tmp_path, "wb") as f:
+                            f.write(show.stdout)
+                        os.replace(tmp_path, fname)
+            _GIT_SYNC["status"] = "State Sync OK"
         except Exception:
             _GIT_SYNC["status"] = "Lokal aktiv"
 
@@ -960,7 +996,133 @@ def berechne_journal_stats(rows_all: list[dict], broker_pos: list[dict], orb_ges
         "by_strat": by_strat,
     }
 
+def berechne_state_sync_audit(
+    aktive_bot_positionen: list[dict],
+    broker_positionen: list[dict],
+    broker_quelle: str,
+    orb_geschuetzt: set[str],
+) -> dict:
+    if broker_quelle != "Alpaca Live":
+        return {"checked": False, "ok": True, "diffs": []}
 
+    def _norm(s: str) -> str:
+        return s.replace("/", "").upper()
+
+    orb_norm = {_norm(s) for s in orb_geschuetzt}
+    loc_map: dict[str, float] = {}
+    for p in aktive_bot_positionen:
+        k = _norm(str(p.get("symbol", "")))
+        if k and k not in orb_norm:
+            loc_map[k] = loc_map.get(k, 0.0) + abs(float(p.get("units", 0.0)))
+
+    brk_map: dict[str, float] = {}
+    for p in broker_positionen:
+        k = _norm(str(p.get("symbol", "")))
+        if k and k not in orb_norm:
+            brk_map[k] = brk_map.get(k, 0.0) + abs(float(p.get("qty", 0.0)))
+
+    diffs = []
+    for k in sorted(set(loc_map) | set(brk_map)):
+        lq, bq = loc_map.get(k, 0.0), brk_map.get(k, 0.0)
+        if lq == 0.0 and bq > 0.0:
+            diffs.append(f"{k}: auf Alpaca ({bq:.4g}), fehlt in v8-JSON")
+        elif bq == 0.0 and lq > 0.0:
+            diffs.append(f"{k}: in v8-JSON ({lq:.4g}), auf Alpaca = 0")
+        elif max(lq, bq) > 0 and abs(lq - bq) / max(lq, bq) > 0.02:
+            diffs.append(f"{k}: v8={lq:.4g} vs Alpaca={bq:.4g}")
+
+    return {"checked": True, "ok": len(diffs) == 0, "diffs": diffs}
+
+
+def bewege_sl_auf_breakeven(sym: str) -> tuple[bool, str]:
+    if not (ALPACA_KEY and ALPACA_SECRET):
+        return False, "Alpaca Keys fehlen"
+    hdrs = _alpaca_headers()
+    pos = _http_json(
+        f"https://paper-api.alpaca.markets/v2/positions/{urllib.parse.quote(sym, safe='')}",
+        headers=hdrs,
+        timeout=6.0,
+    )
+    if str(pos.get("asset_class", "")).lower() == "crypto":
+        return False, "Alpaca erlaubt für Krypto keine nativen Stop-Orders (Cat-SL läuft über v8)."
+
+    entry = round(float(pos.get("avg_entry_price", 0.0)), 2)
+    curr = float(pos.get("current_price", 0.0))
+    side = str(pos.get("side", "long")).lower()
+    qty = abs(float(pos.get("qty", 0.0)))
+    exit_side = "sell" if side == "long" else "buy"
+
+    if side == "long" and curr <= entry:
+        return False, f"{sym} noch nicht im Plus (Live {curr:.2f} $ ≤ Entry {entry:.2f} $)."
+    if side == "short" and curr >= entry:
+        return False, f"{sym} noch nicht im Plus (Live {curr:.2f} $ ≥ Entry {entry:.2f} $)."
+
+    raw_ord = _http_json("https://paper-api.alpaca.markets/v2/orders?status=open&nested=true&limit=100", headers=hdrs, timeout=6.0)
+    stop_order = None
+    for o in (raw_ord if isinstance(raw_ord, list) else []):
+        if str(o.get("symbol", "")).upper() != sym.upper():
+            continue
+        kandidaten = [o] + list(o.get("legs") or [])
+        for cand in kandidaten:
+            if str(cand.get("side", "")).lower() == exit_side and str(cand.get("type", "")).lower() in ("stop", "stop_limit"):
+                stop_order = cand
+                break
+        if stop_order:
+            break
+
+    if stop_order:
+        patch_body = {"stop_price": f"{entry:.2f}"}
+        if str(stop_order.get("type", "")).lower() == "stop_limit":
+            lmt = round(entry * (0.999 if exit_side == "sell" else 1.001), 2)
+            patch_body["limit_price"] = f"{lmt:.2f}"
+        _http_json(
+            f"https://paper-api.alpaca.markets/v2/orders/{urllib.parse.quote(str(stop_order['id']), safe='')}",
+            headers=hdrs,
+            method="PATCH",
+            payload=patch_body,
+            timeout=6.0,
+        )
+        _push_custom_event("BOT", f"SL auf Breakeven: {sym} @ {entry:.2f} $", sym=sym, price=entry)
+        return True, f"Stop-Loss für {sym} auf Breakeven ({entry:.2f} $) gezogen."
+
+    ganze_stk = int(math.floor(qty + 1e-9))
+    if ganze_stk < 1:
+        return False, f"{sym} hat nur Bruchteilsaktien ({qty}) — Alpaca braucht ≥ 1 Aktie für Stop-Orders."
+
+    _http_json(
+        "https://paper-api.alpaca.markets/v2/orders",
+        headers=hdrs,
+        method="POST",
+        payload={
+            "symbol": sym.upper(),
+            "qty": str(ganze_stk),
+            "side": exit_side,
+            "type": "stop",
+            "stop_price": f"{entry:.2f}",
+            "time_in_force": "gtc",
+            "client_order_id": f"BE_{sym.upper()}_{int(time.time())}",
+        },
+        timeout=6.0,
+    )
+    _push_custom_event("BOT", f"Breakeven-Stop erstellt: {ganze_stk}x {sym} @ {entry:.2f} $", sym=sym, price=entry)
+    return True, f"Neuer Breakeven-Stop für {ganze_stk}x {sym} @ {entry:.2f} $ gesetzt."
+
+
+def teilverkauf_position(sym: str, pct: int = 50) -> tuple[bool, str]:
+    if not (ALPACA_KEY and ALPACA_SECRET):
+        return False, "Alpaca Keys fehlen"
+    pct = max(10, min(95, int(pct)))
+    try:
+        _http_json(
+            f"https://paper-api.alpaca.markets/v2/positions/{urllib.parse.quote(sym, safe='')}?percentage={pct}",
+            headers=_alpaca_headers(),
+            method="DELETE",
+            timeout=6.0,
+        )
+    except Exception as e:
+        return False, f"{e} (Hinweis: Falls eine offene SL/TP-Order die Stücke blockiert, diese erst stornieren.)"
+    _push_custom_event("TP", f"{pct}% Teilverkauf ausgelöst: {sym}", sym=sym)
+    return True, f"{pct}% Teilgewinn für {sym} per Market-Order gesendet."
 def lade_terminal_daten() -> dict:
     sync_git_im_hintergrund()
     jetzt_de = datetime.now(ZoneInfo("Europe/Berlin"))
@@ -999,7 +1161,7 @@ def lade_terminal_daten() -> dict:
         if isinstance(o, dict) and o.get("symbol")
     }
 
-    broker_positionen, broker_open_orders, _ = hole_alpaca_live_positionen_und_orders(telemetrie)
+    broker_positionen, broker_open_orders, broker_quelle = hole_alpaca_live_positionen_und_orders(telemetrie)
     broker_price_map = {}
     for p in broker_positionen:
         s_raw, cp = str(p.get("symbol", "")), float(p.get("current_price", 0.0))
@@ -1091,7 +1253,7 @@ def lade_terminal_daten() -> dict:
     hebel_auslastung_pct = round(min(100.0, (aktueller_hebel / max(0.1, max_hebel)) * 100.0), 1)
     orb15_topf_usd = round(gesamt_wert * orb15_allocation, 2)
     cluster_risiko = berechne_cluster_risiko(aktive_bot_positionen, gesamt_wert, orb15_allocation, max_hebel)
-
+    sync_audit = berechne_state_sync_audit(aktive_bot_positionen, broker_positionen, broker_quelle, orb_geschuetzt)
     v3_radar = []
     for slot_key, s_info in telemetrie.get("signale", {}).items():
         sym_r = str(s_info.get("symbol", slot_key.split(" | ")[0]))
@@ -1267,6 +1429,7 @@ def lade_terminal_daten() -> dict:
         "alert_seq": _ALERT_SEQ,
         "bot_console": bot_console_copy,
         "maerkte": maerkte_payload,
+        "sync_audit": sync_audit,
     })
 
 
@@ -1458,7 +1621,28 @@ class LiveTerminalHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json(500, {"ok": False, "msg": str(e)})
             return
+        if self.path == "/api/move_sl_be":
+            sym = str(body.get("symbol", "")).upper()
+            try:
+                ok, msg = bewege_sl_auf_breakeven(sym)
+                if ok:
+                    _aktualisiere_live_snapshot()
+                self._send_json(200 if ok else 400, {"ok": ok, "msg": msg})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "msg": str(e)})
+            return
 
+        if self.path == "/api/partial_close":
+            sym = str(body.get("symbol", "")).upper()
+            pct = int(body.get("pct", 50) or 50)
+            try:
+                ok, msg = teilverkauf_position(sym, pct)
+                if ok:
+                    _aktualisiere_live_snapshot()
+                self._send_json(200 if ok else 400, {"ok": ok, "msg": msg})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "msg": str(e)})
+            return
         if self.path == "/api/run_bot":
             ok, msg = starte_bot_aktion(str(body.get("action", "")))
             self._send_json(200 if ok else 409, {"ok": ok, "msg": msg})

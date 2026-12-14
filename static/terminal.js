@@ -332,6 +332,18 @@ async function apiPost(path, body) {
 }
 async function cancelAlpacaOrder(id, sym) { if (confirm(`Alpaca-Order für ${sym} stornieren?`)) await apiPost('/api/cancel_order', { id, symbol: sym }); }
 async function closeAlpacaPosition(sym) { if (confirm(`Position ${sym} per Market-Order glattstellen?`)) await apiPost('/api/close_position', { symbol: sym }); }
+async function moveSlBreakeven(sym) {
+  if (confirm(`Stop-Loss für ${sym} auf Breakeven (Entry) ziehen?`)) {
+    const res = await apiPost('/api/move_sl_be', { symbol: sym });
+    if (res.ok && res.msg) document.getElementById('chart-hover').innerHTML = `<b class="acc">✓ ${res.msg}</b>`;
+  }
+}
+async function partialClosePosition(sym, pct = 50) {
+  if (confirm(`${pct}% Teilgewinn für ${sym} per Market-Order mitnehmen?`)) {
+    const res = await apiPost('/api/partial_close', { symbol: sym, pct });
+    if (res.ok && res.msg) document.getElementById('chart-hover').innerHTML = `<b class="pos">✓ ${res.msg}</b>`;
+  }
+}
 async function deletePriceAlert(id) { await apiPost('/api/alert', { action:'delete', id }); }
 async function runBotAction(a) { if (a==='v8' && !confirm('alpaca_trader.py jetzt ausführen?')) return; setEventTab('BOT'); await apiPost('/api/run_bot', { action: a }); }
 
@@ -852,16 +864,21 @@ function renderAll() {
         <span class="${isI?'fp-imb':(b.delta>=0?'pos':'neg')}" style="text-align:right;font-weight:800">${b.delta>=0?'+':''}${Math.round(b.delta)}</span></div>`;
     }).join('')}`;
 
-  const bPos = DATA.broker_positionen || [], bOrd = DATA.broker_open_orders || [], alList = DATA.alerts || [];
+const bPos = DATA.broker_positionen || [], bOrd = DATA.broker_open_orders || [], alList = DATA.alerts || [];
+  const sa = DATA.sync_audit || { checked: false, ok: true, diffs: [] };
+  document.getElementById('p4-sl').innerHTML = !sa.checked ? '80/20' : (sa.ok ? '<span style="color:#064e3b">SYNC OK</span>' : '<span style="color:#7f1d1d">⚠ DRIFT</span>');
+  const syncHtml = (sa.checked && !sa.ok)
+    ? `<div class="sync-warn"><b>⚠ STATE-DRIFT (v8 vs. Alpaca):</b><br>${sa.diffs.map(d => '• ' + d).join('<br>')}</div>`
+    : '';
   document.getElementById('panel-4').innerHTML = `
+    ${syncHtml}
     <div class="kv"><span class="mut">ORB15-TOPF (${orbPct}%)</span><span class="gld" style="font-weight:800">${fmt(DATA.orb15_topf_usd,0)} $</span></div>
     <div class="sec-title">ALPACA POSITIONEN (${bPos.length})</div>
-    ${bPos.length===0?'<div class="mut" style="font-size:8.8px">Keine offenen Positionen.</div>':`<table><tr><th>Sym</th><th>Qty</th><th>G/V</th><th></th></tr>${bPos.map(p=>`<tr><td style="font-weight:800">${p.symbol}${orbSet.has(p.symbol)?' <span class="pill-gold">ORB</span>':''}</td><td>${fmtQty(p.qty)}</td><td class="${p.unrealized_pl>=0?'pos':'neg'}" style="font-weight:800">${p.unrealized_pl>=0?'+':''}${fmt(p.unrealized_pl)}$</td><td style="text-align:right"><button class="x-btn" onclick="closeAlpacaPosition('${p.symbol}')">×</button></td></tr>`).join('')}</table>`}
+    ${bPos.length===0?'<div class="mut" style="font-size:8.8px">Keine offenen Positionen.</div>':`<table><tr><th>Sym</th><th>Qty</th><th>G/V</th><th style="text-align:right">Aktion</th></tr>${bPos.map(p=>`<tr><td style="font-weight:800">${p.symbol}${orbSet.has(p.symbol)?' <span class="pill-gold">ORB</span>':''}</td><td>${fmtQty(p.qty)}</td><td class="${p.unrealized_pl>=0?'pos':'neg'}" style="font-weight:800">${p.unrealized_pl>=0?'+':''}${fmt(p.unrealized_pl)}$</td><td><div class="pos-acts"><button class="be-btn" title="SL auf Breakeven ziehen" onclick="moveSlBreakeven('${p.symbol}')">BE</button><button class="tp-btn" title="50% Teilgewinn nehmen" onclick="partialClosePosition('${p.symbol}',50)">50%</button><button class="x-btn" title="Komplett schließen" onclick="closeAlpacaPosition('${p.symbol}')">×</button></div></td></tr>`).join('')}</table>`}
     <div class="sec-title">OFFENE ORDERS (${bOrd.length})</div>
     ${bOrd.length===0?'<div class="mut" style="font-size:8.8px">Keine offenen Orders.</div>':`<table><tr><th>Order</th><th>Typ</th><th>Px</th><th></th></tr>${bOrd.map(o=>`<tr><td style="font-weight:800;color:${o.side==='buy'?'var(--green)':'var(--red)'}">${o.side.toUpperCase()} ${fmtQty(o.qty)} ${o.symbol}</td><td class="mut">${o.type}</td><td>${(o.stop_price||o.limit_price)?fmt(o.stop_price||o.limit_price):'MKT'}</td><td style="text-align:right"><button class="x-btn" onclick="cancelAlpacaOrder('${o.id}','${o.symbol}')">×</button></td></tr>`).join('')}</table>`}
     <div class="sec-title">PREIS-ALARME (${alList.length})</div>
     ${alList.length===0?'<div class="mut" style="font-size:8.5px">Shift+Klick im Chart oder <code>ALERT QQQ 515</code>.</div>':alList.map(a=>`<div class="kv" style="font-size:8.8px"><span class="acc" style="cursor:pointer" onclick="selectAsset('${a.symbol}')">🔔 <b>${a.symbol}</b> ${a.dir==='ABOVE'?'▲':'▼'} ${fmt(a.price)}$</span><button class="x-btn" onclick="deletePriceAlert('${a.id}')">×</button></div>`).join('')}`;
-
   const nahC = (m.waende||[]).filter(w=>Math.abs(Number(w.abstand_pct||0))<=0.5).length;
   document.getElementById('p5-count').textContent = `${(m.waende||[]).length} AKTIV • ${nahC} NAH`;
   document.getElementById('panel-5').innerHTML = `<table><tr><th>Typ</th><th>Quelle</th><th>Mitte</th><th>Abst.</th><th>Str</th></tr>${(m.waende||[]).map(w=>{const n=Math.abs(Number(w.abstand_pct||0))<=0.5;return `<tr style="${n?'background:rgba(56,189,248,0.10)':''}"><td><span class="${w.typ==='Sup'?'pill-ok':'pill-warn'}">${w.typ}</span></td><td>${w.quelle}${n?' <span class="pill-info">NAH</span>':''}</td><td style="font-weight:700">${fmt(w.mitte)}</td><td class="${w.abstand_pct>=0?'neg':'pos'}">${w.abstand_pct>=0?'+':''}${fmt(w.abstand_pct)}%</td><td class="gld">${'●'.repeat(w.staerke)}</td></tr>`;}).join('')}</table>`;
