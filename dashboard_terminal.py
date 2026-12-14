@@ -14,10 +14,12 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from zoneinfo import ZoneInfo
+
 from dotenv import load_dotenv
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
 from strategies.sma_crossover import sma
 from strategies.rsi_strategy import rsi
 from strategies.bollinger_strategy import bollinger_lower
@@ -26,7 +28,13 @@ from strategies.price_action_vp import generiere_pa_vp_signale, berechne_footpri
 try:
     from live_signals import LIVE_CLUSTER_CAPS, LIVE_MARKETS
 except Exception:
-    LIVE_CLUSTER_CAPS = {"CRYPTO": 0.25, "TECH_IDX": 0.35, "METALS": 0.25, "DEFENSIVE": 0.25, "BROAD_IDX": 0.40}
+    LIVE_CLUSTER_CAPS = {
+        "CRYPTO": 0.25,
+        "TECH_IDX": 0.35,
+        "METALS": 0.25,
+        "DEFENSIVE": 0.25,
+        "BROAD_IDX": 0.40,
+    }
     LIVE_MARKETS = {}
 
 load_dotenv()
@@ -43,7 +51,6 @@ ALERTS_DATEI = "terminal_alerts.json"
 HOST = "127.0.0.1"
 PORT = 8050
 MAX_OVERNIGHT_SPREAD_PCT = 0.20
-MAX_OFFENE_POS = 8
 MAX_OVERNIGHT_HEBEL = 1.0
 
 ASSETS = {
@@ -219,7 +226,14 @@ def starte_bot_aktion(aktion: str) -> tuple[bool, str]:
 
     def _worker():
         try:
-            proc = subprocess.Popen(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            proc = subprocess.Popen(
+                cmd_list,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             assert proc.stdout is not None
             for line in proc.stdout:
                 txt = line.rstrip("\r\n")
@@ -276,10 +290,21 @@ def _aktualisiere_orb15_23_scanner():
 
     try:
         for _ in range(10):
-            params = {"symbols": ",".join(ORB_23_UNIVERSUM), "timeframe": "5Min", "start": start_iso, "limit": "10000", "adjustment": "all", "feed": "sip"}
+            params = {
+                "symbols": ",".join(ORB_23_UNIVERSUM),
+                "timeframe": "5Min",
+                "start": start_iso,
+                "limit": "10000",
+                "adjustment": "all",
+                "feed": "sip",
+            }
             if page_token:
                 params["page_token"] = page_token
-            res = _http_json(f"https://data.alpaca.markets/v2/stocks/bars?{urllib.parse.urlencode(params)}", headers=headers, timeout=12.0)
+            res = _http_json(
+                f"https://data.alpaca.markets/v2/stocks/bars?{urllib.parse.urlencode(params)}",
+                headers=headers,
+                timeout=12.0,
+            )
             for sym, b_list in (res.get("bars") or {}).items():
                 if sym in bars_by_sym and b_list:
                     bars_by_sym[sym].extend(b_list)
@@ -298,7 +323,10 @@ def _aktualisiere_orb15_23_scanner():
             continue
         df = pd.DataFrame(b_list)
         df["t"] = pd.to_datetime(df["t"], utc=True).dt.tz_convert("America/New_York").dt.tz_localize(None)
-        df = df.set_index("t").sort_index().rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume", "n": "Trades", "vw": "BarVWAP"})
+        df = df.set_index("t").sort_index().rename(columns={
+            "o": "Open", "h": "High", "l": "Low", "c": "Close",
+            "v": "Volume", "n": "Trades", "vw": "BarVWAP",
+        })
         df = df[["Open", "High", "Low", "Close", "Volume", "Trades", "BarVWAP"]].dropna()
         df = df[~df.index.duplicated(keep="last")].between_time("09:30", "15:55")
         if df.empty:
@@ -337,7 +365,10 @@ def _aktualisiere_orb15_23_scanner():
         trig = h15 if side == "LONG" else l15
 
         gestern = df[dates == all_days[-2]]
-        pd_val, pd_vah = _berechne_vp_va_fast(gestern["High"].to_numpy(), gestern["Low"].to_numpy(), gestern["BarVWAP"].to_numpy(), gestern["Volume"].to_numpy())
+        pd_val, pd_vah = _berechne_vp_va_fast(
+            gestern["High"].to_numpy(), gestern["Low"].to_numpy(),
+            gestern["BarVWAP"].to_numpy(), gestern["Volume"].to_numpy(),
+        )
         in_va = bool(np.isfinite(pd_val) and np.isfinite(pd_vah) and (pd_val <= trig <= pd_vah))
         vwap_ok = (c15 >= vw15) if side == "LONG" else (c15 <= vw15)
 
@@ -361,7 +392,12 @@ def _aktualisiere_orb15_23_scanner():
 
     rows.sort(key=lambda r: (0 if r["status"] == "QUAL!" else 1, -r["score"]))
     with _ORB_SCAN_LOCK:
-        _ORB_SCAN_CACHE.update({"ts": time.time(), "date": ref_date_str, "status": f"{sum(1 for r in rows if r['status'] == 'QUAL!')} QUAL / {len(rows)} OK", "rows": rows})
+        _ORB_SCAN_CACHE.update({
+            "ts": time.time(),
+            "date": ref_date_str,
+            "status": f"{sum(1 for r in rows if r['status'] == 'QUAL!')} QUAL / {len(rows)} OK",
+            "rows": rows,
+        })
 
 
 def _orb_scanner_loop():
@@ -409,7 +445,15 @@ def berechne_quant_daily_basis(yf_ticker: str, fallback_kurs: float) -> dict:
             "cat_sl_pct": round(min(12.0, max(5.0, vol20 * 3.5 * 100.0)), 1),
         }
     except Exception:
-        return {"rsi2": 50.0, "sma200_d": round(fallback_kurs, 2), "sma50_d": round(fallback_kurs, 2), "high20_prev": round(fallback_kurs * 1.02, 2), "pdh": round(fallback_kurs * 1.01, 2), "pdl": round(fallback_kurs * 0.99, 2), "cat_sl_pct": 6.0}
+        return {
+            "rsi2": 50.0,
+            "sma200_d": round(fallback_kurs, 2),
+            "sma50_d": round(fallback_kurs, 2),
+            "high20_prev": round(fallback_kurs * 1.02, 2),
+            "pdh": round(fallback_kurs * 1.01, 2),
+            "pdl": round(fallback_kurs * 0.99, 2),
+            "cat_sl_pct": 6.0,
+        }
 
 
 def berechne_cluster_risiko(aktive_bot_positionen: list[dict], gesamt_wert: float, orb15_allocation: float, max_hebel: float) -> list[dict]:
@@ -417,13 +461,21 @@ def berechne_cluster_risiko(aktive_bot_positionen: list[dict], gesamt_wert: floa
     cmap: dict[str, dict] = {}
     for cl, cap_ratio in LIVE_CLUSTER_CAPS.items():
         cap_eff = float(cap_ratio) * (1.0 if "CRYPTO" in cl.upper() else max_hebel)
-        cmap[cl] = {"cluster": cl, "cap_pct": round(cap_eff * 100.0, 1), "cap_usd": round(v8_basis * cap_eff, 2), "used_usd": 0.0, "used_pct": 0.0, "fill_pct": 0.0, "symbols": []}
+        cmap[cl] = {
+            "cluster": cl, "cap_pct": round(cap_eff * 100.0, 1), "cap_usd": round(v8_basis * cap_eff, 2),
+            "used_usd": 0.0, "used_pct": 0.0, "fill_pct": 0.0, "symbols": [],
+        }
     for pos in aktive_bot_positionen:
         sym = pos["symbol"]
         val = float(pos["units"]) * float(pos["live"])
-        cl = (LIVE_MARKETS.get(sym) or {}).get("cluster") or ("CRYPTO" if sym in ("BTC/USD", "ETH/USD", "SOL/USD") else ("METALS" if sym in ("GLD", "SLV") else "SONST"))
+        cl = (LIVE_MARKETS.get(sym) or {}).get("cluster") or (
+            "CRYPTO" if sym in ("BTC/USD", "ETH/USD", "SOL/USD") else ("METALS" if sym in ("GLD", "SLV") else "SONST")
+        )
         if cl not in cmap:
-            cmap[cl] = {"cluster": cl, "cap_pct": 30.0, "cap_usd": round(v8_basis * 0.30, 2), "used_usd": 0.0, "used_pct": 0.0, "fill_pct": 0.0, "symbols": []}
+            cmap[cl] = {
+                "cluster": cl, "cap_pct": 30.0, "cap_usd": round(v8_basis * 0.30, 2),
+                "used_usd": 0.0, "used_pct": 0.0, "fill_pct": 0.0, "symbols": [],
+            }
         cmap[cl]["used_usd"] = round(cmap[cl]["used_usd"] + val, 2)
         if sym not in cmap[cl]["symbols"]:
             cmap[cl]["symbols"].append(sym)
@@ -473,14 +525,19 @@ def hole_alpaca_5m_bars(sym: str) -> pd.DataFrame:
     if not (ALPACA_KEY and ALPACA_SECRET):
         return pd.DataFrame()
     start_iso = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT00:00:00Z")
-    params = urllib.parse.urlencode({"timeframe": "5Min", "start": start_iso, "limit": "1000", "adjustment": "all", "feed": "sip"})
+    params = urllib.parse.urlencode({
+        "timeframe": "5Min", "start": start_iso, "limit": "1000", "adjustment": "all", "feed": "sip"
+    })
     try:
         bars = (_http_json(f"https://data.alpaca.markets/v2/stocks/{sym}/bars?{params}", headers=_alpaca_headers(), timeout=5.0)).get("bars") or []
         if not bars:
             return pd.DataFrame()
         df = pd.DataFrame(bars)
         df["t"] = pd.to_datetime(df["t"], utc=True).dt.tz_convert("Europe/Berlin").dt.tz_localize(None)
-        df = df.set_index("t").sort_index().rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume", "vw": "BarVWAP", "n": "Trades"})
+        df = df.set_index("t").sort_index().rename(columns={
+            "o": "Open", "h": "High", "l": "Low", "c": "Close",
+            "v": "Volume", "vw": "BarVWAP", "n": "Trades",
+        })
         return df[[c for c in ["Open", "High", "Low", "Close", "Volume", "BarVWAP", "Trades"] if c in df.columns]].dropna()
     except Exception:
         return pd.DataFrame()
@@ -510,7 +567,6 @@ def berechne_orb_box_und_vwap(df_5m: pd.DataFrame, is_crypto: bool) -> tuple[dic
 
 
 def erkenne_us_block_prints(sym: str, df_5m: pd.DataFrame):
-    """Erkennt 5m-Volumen-Spikes >= 3.0x des 20-Bar-Medians auf US-Titeln."""
     if df_5m.empty or len(df_5m) < 25:
         return
     last = df_5m.iloc[-1]
@@ -539,14 +595,20 @@ def hole_live_kurse_und_spreads(us_hauptboerse: bool) -> tuple[dict[str, float],
         t0 = time.perf_counter()
         if crypto_syms:
             try:
-                daten = _http_json(f"https://data.alpaca.markets/v1beta3/crypto/us/latest/trades?symbols={','.join(crypto_syms)}", headers=headers, timeout=3.5).get("trades", {})
+                daten = _http_json(
+                    f"https://data.alpaca.markets/v1beta3/crypto/us/latest/trades?symbols={','.join(crypto_syms)}",
+                    headers=headers, timeout=3.5
+                ).get("trades", {})
                 for sym, info in daten.items():
                     kurse[sym], spreads[sym] = float(info["p"]), 0.02
             except Exception:
                 pass
         if stock_syms:
             try:
-                snap = _http_json(f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={','.join(stock_syms)}&feed=sip", headers=headers, timeout=4.0)
+                snap = _http_json(
+                    f"https://data.alpaca.markets/v2/stocks/snapshots?symbols={','.join(stock_syms)}&feed=sip",
+                    headers=headers, timeout=4.0
+                )
                 _API_LATENCY_MS = int((time.perf_counter() - t0) * 1000)
                 for sym in stock_syms:
                     item = snap.get(sym) or {}
@@ -593,13 +655,17 @@ def hole_alpaca_live_positionen_und_orders(telemetrie: dict) -> tuple[list[dict]
             raw_ord = _http_json("https://paper-api.alpaca.markets/v2/orders?status=open&nested=true&limit=100", headers=headers, timeout=4.0)
             if isinstance(raw_ord, list):
                 for o in raw_ord:
-                    legs = [{"id": lg.get("id", ""), "type": lg.get("type", ""), "side": lg.get("side", ""),
-                             "stop_price": float(lg["stop_price"]) if lg.get("stop_price") else None,
-                             "limit_price": float(lg["limit_price"]) if lg.get("limit_price") else None} for lg in (o.get("legs") or [])]
+                    legs = [{
+                        "id": lg.get("id", ""), "type": lg.get("type", ""), "side": lg.get("side", ""),
+                        "stop_price": float(lg["stop_price"]) if lg.get("stop_price") else None,
+                        "limit_price": float(lg["limit_price"]) if lg.get("limit_price") else None,
+                    } for lg in (o.get("legs") or [])]
                     open_orders.append({
-                        "id": o.get("id", ""), "symbol": o.get("symbol", ""), "side": o.get("side", ""), "qty": float(o.get("qty", 0.0) or 0.0),
-                        "type": o.get("type", ""), "stop_price": float(o["stop_price"]) if o.get("stop_price") else None,
-                        "limit_price": float(o["limit_price"]) if o.get("limit_price") else None, "client_order_id": o.get("client_order_id", ""), "legs": legs,
+                        "id": o.get("id", ""), "symbol": o.get("symbol", ""), "side": o.get("side", ""),
+                        "qty": float(o.get("qty", 0.0) or 0.0), "type": o.get("type", ""),
+                        "stop_price": float(o["stop_price"]) if o.get("stop_price") else None,
+                        "limit_price": float(o["limit_price"]) if o.get("limit_price") else None,
+                        "client_order_id": o.get("client_order_id", ""), "legs": legs,
                     })
         except Exception:
             pass
@@ -621,7 +687,12 @@ def hole_slow_feeds() -> dict:
                     t_de = pd.to_datetime(str(it.get("created_at", "")), utc=True).tz_convert("Europe/Berlin").strftime("%d.%m %H:%M")
                 except Exception:
                     t_de = str(it.get("created_at", ""))[:16]
-                news_liste.append({"zeit": t_de, "syms": ", ".join((it.get("symbols") or [])[:3]), "headline": str(it.get("headline", "")), "url": str(it.get("url", ""))})
+                news_liste.append({
+                    "zeit": t_de,
+                    "syms": ", ".join((it.get("symbols") or [])[:3]),
+                    "headline": str(it.get("headline", "")),
+                    "url": str(it.get("url", "")),
+                })
         except Exception:
             pass
         try:
@@ -690,9 +761,15 @@ def _baue_kerzen_liste(df_bars: pd.DataFrame, count: int = 160) -> list[dict]:
         cvd += dv
         ts_ms = int(idx.tz_localize("Europe/Berlin", ambiguous="NaT", nonexistent="shift_forward").timestamp() * 1000) if pd.notna(idx) else 0
         liste.append({
-            "ts_iso": idx.strftime("%Y-%m-%d %H:%M:%S"), "ts_ms": ts_ms, "t": idx.strftime("%d.%m %H:%M"),
-            "o": round(float(r["Open"]), 2), "h": round(float(r["High"]), 2), "l": round(float(r["Low"]), 2), "c": round(float(r["Close"]), 2),
-            "d": round(dv, 1), "cvd": round(cvd, 1),
+            "ts_iso": idx.strftime("%Y-%m-%d %H:%M:%S"),
+            "ts_ms": ts_ms,
+            "t": idx.strftime("%d.%m %H:%M"),
+            "o": round(float(r["Open"]), 2),
+            "h": round(float(r["High"]), 2),
+            "l": round(float(r["Low"]), 2),
+            "c": round(float(r["Close"]), 2),
+            "d": round(dv, 1),
+            "cvd": round(cvd, 1),
             "e9": round(float(r["e9"]), 2) if pd.notna(r["e9"]) else None,
             "e21": round(float(r["e21"]), 2) if pd.notna(r["e21"]) else None,
             "markers": [],
@@ -886,7 +963,7 @@ def berechne_journal_stats(rows_all: list[dict], broker_pos: list[dict], orb_ges
 def lade_terminal_daten() -> dict:
     sync_git_im_hintergrund()
     jetzt_de = datetime.now(ZoneInfo("Europe/Berlin"))
-    session_24_5_aktiv, us_hauptboerse, session_name = aktuelle_us_session()
+    _, us_hauptboerse, session_name = aktuelle_us_session()
     makro_info, bars_map = hole_historische_basis()
     dxy_info = makro_info["dxy"]
     slow_feeds = hole_slow_feeds()
@@ -915,9 +992,13 @@ def lade_terminal_daten() -> dict:
     orb15_allocation = float(telemetrie.get("orb15_allocation", 0.20))
     orb15_state = lade_orb15_state(telemetrie)
     orb_geschuetzt = set(telemetrie.get("orb_geschuetzte_symbole", []))
-    orb_orders_by_sym = {str(o.get("symbol", "")): o for o in (orb15_state.get("orders") or []) if isinstance(o, dict) and o.get("symbol")}
+    orb_orders_by_sym = {
+        str(o.get("symbol", "")): o
+        for o in (orb15_state.get("orders") or [])
+        if isinstance(o, dict) and o.get("symbol")
+    }
 
-    broker_positionen, broker_open_orders, broker_pos_quelle = hole_alpaca_live_positionen_und_orders(telemetrie)
+    broker_positionen, broker_open_orders, _ = hole_alpaca_live_positionen_und_orders(telemetrie)
     broker_price_map = {}
     for p in broker_positionen:
         s_raw, cp = str(p.get("symbol", "")), float(p.get("current_price", 0.0))
@@ -947,8 +1028,11 @@ def lade_terminal_daten() -> dict:
         ereignisse.extend(_CUSTOM_EVENTS[:12])
 
     if orb15_state.get("last_scan_date"):
-        ereignisse.append({"zeit": str(orb15_state.get("last_scan_ny", ""))[-8:] or "09:45:00", "typ": "ORB15",
-                           "text": f"ORB15 Scan ({orb15_state.get('last_scan_date')}): {orb15_state.get('last_placed', 0)}/{orb15_state.get('qualified_count', 0)} Orders"})
+        ereignisse.append({
+            "zeit": str(orb15_state.get("last_scan_ny", ""))[-8:] or "09:45:00",
+            "typ": "ORB15",
+            "text": f"ORB15 Scan ({orb15_state.get('last_scan_date')}): {orb15_state.get('last_placed', 0)}/{orb15_state.get('qualified_count', 0)} Orders",
+        })
     if orb15_state.get("last_cancel_date") and orb15_state.get("cancelled_symbols"):
         ereignisse.append({"zeit": "18:00:00", "typ": "ORB15", "text": f"ORB15 12:00 Storno: {', '.join(orb15_state['cancelled_symbols'])}"})
     if orb15_state.get("last_eod_date") and orb15_state.get("eod_closed"):
@@ -959,9 +1043,19 @@ def lade_terminal_daten() -> dict:
         pnl_v, grund_txt = float(row.get("Gewinn_USD", 0.0)), str(row.get("Grund", ""))
         tag = "TP" if "Teilgewinn" in grund_txt else ("PROFIT" if pnl_v >= 0 else "STOP")
         strat_full, sym_row, exit_t = str(row.get("Strategie", "")), str(row.get("Symbol", "")), str(row.get("Ausstieg_Zeit", ""))
-        journal_tabelle.append({"zeit": exit_t[5:16] if len(exit_t) >= 16 else exit_t, "symbol": sym_row,
-                                "ausstieg": round(float(row.get("Ausstieg_Kurs", 0.0)), 2), "grund": grund_txt, "pnl_usd": round(pnl_v, 2), "tag": tag})
-        ereignisse.append({"zeit": exit_t[-8:] if len(exit_t) >= 8 else exit_t, "typ": tag, "text": f"{strat_full} • Exit {row.get('Ausstieg_Kurs')} $ ({pnl_v:+.2f} $)"})
+        journal_tabelle.append({
+            "zeit": exit_t[5:16] if len(exit_t) >= 16 else exit_t,
+            "symbol": sym_row,
+            "ausstieg": round(float(row.get("Ausstieg_Kurs", 0.0)), 2),
+            "grund": grund_txt,
+            "pnl_usd": round(pnl_v, 2),
+            "tag": tag,
+        })
+        ereignisse.append({
+            "zeit": exit_t[-8:] if len(exit_t) >= 8 else exit_t,
+            "typ": tag,
+            "text": f"{strat_full} • Exit {row.get('Ausstieg_Kurs')} $ ({pnl_v:+.2f} $)",
+        })
 
     buckets = konto.get("buckets", {})
     aktive_bot_positionen, investiert_wert_gesamt, offene_slot_keys = [], 0.0, set()
@@ -1076,7 +1170,13 @@ def lade_terminal_daten() -> dict:
         chg_1h = ((kurs / float(df_1h["Close"].iloc[-2])) - 1) * 100 if len(df_1h) >= 2 else 0.0
         chg_4h = ((kurs / float(close.iloc[-2])) - 1) * 100 if len(close) >= 2 else 0.0
         chg_24h = ((kurs / float(close.iloc[-7])) - 1) * 100 if len(close) >= 7 else 0.0
-        treiber_score = (30 if kurs > float(b_data["s100"].iloc[-1]) else 0) + (20 if daily_trend_ok else 0) + (20 if float(b_data["e9"].iloc[-1]) > float(b_data["e21"].iloc[-1]) else 0) + (15 if kurs > poc else 0) + (15 if delta > 0 else 0)
+        treiber_score = (
+            (30 if kurs > float(b_data["s100"].iloc[-1]) else 0)
+            + (20 if daily_trend_ok else 0)
+            + (20 if float(b_data["e9"].iloc[-1]) > float(b_data["e21"].iloc[-1]) else 0)
+            + (15 if kurs > poc else 0)
+            + (15 if delta > 0 else 0)
+        )
 
         orb_ord = orb_orders_by_sym.get(sym)
         if aktive_pos > 0:
@@ -1306,7 +1406,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .health-bad { color:#fb7185; font-weight:900; animation:pulseDot 1s infinite; }
   canvas { width:100%; height:100%; display:block; border-radius:2px; cursor:crosshair; }
 
-  /* F10 Quick-Bracket-Ticket Modal */
   .modal-bg { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:99; align-items:center; justify-content:center; }
   .modal-bg.open { display:flex; }
   .modal-box { background:var(--panel); border:1px solid var(--accent); border-radius:5px; width:360px; box-shadow:0 10px 30px rgba(0,0,0,0.65); overflow:hidden; }
@@ -1315,9 +1414,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .fld label { display:block; font-size:8.5px; color:var(--muted); margin-bottom:2px; text-transform:uppercase; }
   .fld input, .fld select { width:100%; background:#06080c; color:var(--text); border:1px solid var(--border-hi); border-radius:3px; padding:4px 6px; font-family:inherit; font-size:10px; font-weight:700; }
   .calc-box { background:#06080c; border:1px solid var(--border); border-radius:3px; padding:6px 8px; font-size:9.3px; }
+  #err-banner { display:none; background:#7f1d1d; color:#fecaca; padding:4px 10px; font-weight:800; font-size:10px; border-bottom:1px solid #f43f5e; }
 </style>
 </head>
 <body>
+
+<div id="err-banner"></div>
 
 <div class="topbar">
   <div class="brand-wrap">
@@ -1478,7 +1580,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- F10 Quick-Bracket-Ticket Modal -->
 <div class="modal-bg" id="orderModal">
   <div class="modal-box">
     <div class="p-head"><span>F10 • QUICK-BRACKET-TICKET (ALPACA PAPER)</span><button class="x-btn" onclick="closeOrderModal()">×</button></div>
@@ -1525,11 +1626,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </div>
 
 <script>
+window.onerror = function(msg, src, line) {
+  const b = document.getElementById('err-banner');
+  if (b) { b.style.display = 'block'; b.textContent = 'JS-FEHLER (Zeile ' + line + '): ' + msg; }
+};
+
 let DATA = "__DATA_JSON__";
+if (!DATA || typeof DATA !== 'object') DATA = {};
+if (!DATA.maerkte || typeof DATA.maerkte !== 'object') DATA.maerkte = {};
 let SYMBOLS = Object.keys(DATA.maerkte);
 const QUAD_SYMS = ['QQQ', 'DIA', 'IBIT', 'GLD'];
 
-// Persistente Einstellungen laden (localStorage)
 const LS_KEY = 'quant_terminal_v8_prefs';
 function loadPrefs() { try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch { return {}; } }
 const PREFS = loadPrefs();
@@ -1542,7 +1649,7 @@ function savePrefs() {
   } catch {}
 }
 
-let activeSym = SYMBOLS[0];
+let activeSym = SYMBOLS[0] || '';
 let activeTf = PREFS.activeTf || '5m';
 let quadMode = false;
 let visibleCandles = PREFS.visibleCandles || 65;
@@ -1556,17 +1663,17 @@ let showEmas = true, liveStream = true;
 let soundEnabled = !!PREFS.soundEnabled;
 let whaleThreshold = PREFS.whaleThreshold || 100000;
 let whaleDiscord = !!PREFS.whaleDiscord;
-let pinnedWhale = null; // {sym, price, side, usd}
+let pinnedWhale = null;
 let lastSignalFingerprint = '', lastAlertSeq = DATA.alert_seq || 0;
 let countdown = 3, tickCount = 0, isFetching = false, hoverIdx = -1, hoverY = -1;
 let lastPriceMap = {};
 
-// Echtzeit-WebSocket-State (Sub-Sekunden + Interaktive Whale-Bubbles)
 const wsLivePrices = {};
 const wsL2Book = {};
-const wsWhales = []; // {tsMs, zeit, sym, price, qty, usd, side}
-let wsTickCounter = 0, wsLastPaintTs = 0, cryptoWs = null;
-let chartWhaleBubbles = []; // Hitboxes für Mouse-Hover
+const wsWhales = [];
+let wsTickCounter = 0, wsLastPaintTs = 0, cryptoWs = null, sipWs = null;
+const sipSubscribed = new Set();
+let chartWhaleBubbles = [];
 
 const THEMES = [
   { cls:'', name:'Amber', accent:'#f59e0b', cyan:'#38bdf8', mag:'#e879f9', green:'#10b981', red:'#f43f5e', gold:'#fbbf24', bg:'#030406' },
@@ -1624,9 +1731,8 @@ function toggleLive() {
   else { pill.classList.add('paused'); pill.textContent = 'PAUSIERT'; dot.style.background = '#f43f5e'; }
 }
 
-// === F10 QUICK-BRACKET-TICKET ===
 function openOrderModal(symOverride) {
-  const sym = symOverride || (activeSym.includes('/') ? 'QQQ' : activeSym);
+  const sym = symOverride || (activeSym.includes('/') ? 'QQQ' : (activeSym || 'QQQ'));
   const m = DATA.maerkte[sym];
   const px = m ? m.kurs : 100;
   document.getElementById('ord-sym').value = sym;
@@ -1667,7 +1773,6 @@ async function submitBracketOrder() {
   if (res.ok) closeOrderModal();
 }
 
-// === DYNAMISCHES LADEN BELIEBIGER 23-TICKER ===
 async function loadAndSelectSymbol(sym) {
   const s = sym.trim().toUpperCase();
   if (DATA.maerkte[s]) { selectAsset(s); return; }
@@ -1682,7 +1787,6 @@ async function loadAndSelectSymbol(sym) {
   }
 }
 
-// === SUB-SEKUNDEN CRYPTO WEBSOCKET + INTERAKTIVE WHALES ===
 function applyWsPricesToData() {
   Object.entries(wsLivePrices).forEach(([sym, px]) => {
     const m = DATA && DATA.maerkte ? DATA.maerkte[sym] : null;
@@ -1742,8 +1846,11 @@ function connectCryptoWebSocket() {
             if (usdVal >= whaleThreshold) {
               playWhalePing(side);
               if (whaleDiscord && usdVal >= 500000) {
-                fetch('/api/whale_discord', { method:'POST', headers:{'Content-Type':'application/json'},
-                  body: JSON.stringify({ text: `**[MEGA-WAL]** ${sym} Taker-${side} ${qty.toFixed(2)} (${fmtUsdCompact(usdVal)}) @ ${fmt(px)} $` }) }).catch(()=>{});
+                fetch('/api/whale_discord', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ text: `**[MEGA-WAL]** ${sym} Taker-${side} ${qty.toFixed(2)} (${fmtUsdCompact(usdVal)}) @ ${fmt(px)} $` })
+                }).catch(() => {});
               }
               if (eventTab === 'LOG') renderPanel12();
             }
@@ -1769,6 +1876,72 @@ function connectCryptoWebSocket() {
   } catch { badge.textContent = 'WS: OFF'; }
 }
 
+function syncSipSubscriptions() {
+  if (!sipWs || sipWs.readyState !== WebSocket.OPEN) return;
+  const stockSyms = Object.keys(DATA.maerkte || {}).filter(s => !(DATA.maerkte[s] && DATA.maerkte[s].is_crypto));
+  const missing = stockSyms.filter(s => !sipSubscribed.has(s));
+  if (!missing.length) return;
+  missing.forEach(s => sipSubscribed.add(s));
+  sipWs.send(JSON.stringify({ action: 'subscribe', trades: missing, quotes: missing }));
+}
+
+function connectAlpacaSipWebSocket() {
+  const badge = document.getElementById('ws-badge');
+  const aKey = "__ALPACA_KEY__";
+  const aSec = "__ALPACA_SECRET__";
+  if (!aKey || !aSec) return;
+  try {
+    sipWs = new WebSocket('wss://stream.data.alpaca.markets/v2/sip');
+    sipWs.onopen = () => {
+      sipSubscribed.clear();
+      sipWs.send(JSON.stringify({ action: 'auth', key: aKey, secret: aSec }));
+    };
+    sipWs.onmessage = (ev) => {
+      if (!liveStream) return;
+      try {
+        const arr = JSON.parse(ev.data);
+        if (!Array.isArray(arr)) return;
+        for (const msg of arr) {
+          if (msg.T === 'success' && msg.msg === 'authenticated') {
+            badge.textContent = 'WS: CRYPTO+SIP';
+            badge.classList.add('on');
+            syncSipSubscriptions();
+          } else if (msg.T === 't' && msg.S && msg.p) {
+            const sym = String(msg.S).toUpperCase();
+            const px = Math.round(parseFloat(msg.p) * 100) / 100;
+            const qty = parseFloat(msg.s || '0');
+            if (!px || isNaN(px)) continue;
+            wsLivePrices[sym] = px;
+            wsTickCounter += 1;
+
+            const usdVal = px * qty;
+            if (usdVal >= 100000) {
+              const nowMs = Date.now();
+              const nowStr = new Date().toLocaleTimeString('de-DE', { timeZone: 'Europe/Berlin' });
+              const side = (msg.c || []).includes('1') ? 'SELL' : 'BUY';
+              wsWhales.unshift({ tsMs: nowMs, zeit: nowStr, sym, price: px, qty, usd: usdVal, side });
+              if (wsWhales.length > 80) wsWhales.pop();
+              if (usdVal >= whaleThreshold) {
+                playWhalePing(side);
+                if (eventTab === 'LOG') renderPanel12();
+              }
+            }
+
+            if (sym === activeSym && (Date.now() - wsLastPaintTs) >= 220) {
+              wsLastPaintTs = Date.now();
+              applyWsPricesToData();
+              const m = DATA.maerkte[activeSym];
+              if (m) { updateTopPriceBadge(m); if (!quadMode) renderChart(m); }
+            }
+          }
+        }
+      } catch {}
+    };
+    sipWs.onclose = () => { setTimeout(connectAlpacaSipWebSocket, 5000); };
+    sipWs.onerror = () => { try { sipWs.close(); } catch {} };
+  } catch {}
+}
+
 async function apiPost(path, body) {
   try {
     const resp = await fetch(path, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {}) });
@@ -1791,6 +1964,7 @@ async function fetchLiveTick() {
     const resp = await fetch('/api/live', { cache:'no-store' });
     if (resp.ok) {
       DATA = await resp.json();
+      if (!DATA.maerkte || typeof DATA.maerkte !== 'object') DATA.maerkte = {};
       SYMBOLS = Object.keys(DATA.maerkte);
       applyWsPricesToData();
       tickCount += 1;
@@ -1927,6 +2101,7 @@ function renderQuadCharts() {
     const m = DATA.maerkte[sym], canvas = document.getElementById('qChart' + i);
     if (!m || !canvas) return;
     const dpr = window.devicePixelRatio || 1, rect = canvas.parentElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
     const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
     const W = rect.width, H = rect.height;
@@ -1959,6 +2134,7 @@ function renderChart(m) {
   if (!m) return;
   const t = THEMES[themeIdx], canvas = document.getElementById('mainChart');
   const dpr = window.devicePixelRatio || 1, rect = canvas.parentElement.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
   canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
   const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
   const W = rect.width, H = rect.height;
@@ -2016,9 +2192,9 @@ function renderChart(m) {
       if (lg.limit_price) levels.push({p:lg.limit_price, col:t.green, lbl:'ALPACA TP'});
     });
   });
-  (m.alerts||[]).forEach(al => levels.push({p:al.price, col:'#22d3ee', lbl:`🔔 ALARM ${fmt(al.price)}`}));
+  (m.alerts||[]).forEach(al => levels.push({p:al.price, col:'#22d3ee', lbl:`ALARM ${fmt(al.price)}`}));
   if (pinnedWhale && pinnedWhale.sym === m.symbol) {
-    levels.push({p:pinnedWhale.price, col:t.mag, lbl:`🐋 WHALE-LEVEL ${pinnedWhale.side} ${fmtUsdCompact(pinnedWhale.usd)}`});
+    levels.push({p:pinnedWhale.price, col:t.mag, lbl:`WHALE-LEVEL ${pinnedWhale.side} ${fmtUsdCompact(pinnedWhale.usd)}`});
   }
 
   levels.forEach(lv => {
@@ -2068,7 +2244,6 @@ function renderChart(m) {
     });
   }
 
-  // INTERAKTIVE WHALE-BUBBLES direkt auf den Kerzen
   chartWhaleBubbles = [];
   const symWhales = wsWhales.filter(w => w.sym === m.symbol && w.usd >= whaleThreshold && w.price >= minP && w.price <= maxP);
   symWhales.forEach(w => {
@@ -2089,7 +2264,6 @@ function renderChart(m) {
     chartWhaleBubbles.push({ x: bx, y: by, r, w });
   });
 
-  // Delta + CVD Sub-Pane
   const maxD = Math.max(...candles.map(c=>Math.abs(c.d)), 1), midD = deltaTop + deltaH / 2;
   ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.beginPath(); ctx.moveTo(6, deltaTop-4); ctx.lineTo(W-padR, deltaTop-4); ctx.stroke();
   ctx.fillStyle = '#64748b'; ctx.font = 'bold 8px monospace'; ctx.fillText(`DELTA / CVD (${candles.length} Bars${panOffset>0?' • PAN -'+panOffset:''})`, 8, deltaTop+7);
@@ -2106,7 +2280,6 @@ function renderChart(m) {
   });
   ctx.stroke();
 
-  // Fadenkreuz + Whale-Bubble-Hover
   if (hoverIdx >= 0 && hoverIdx < candles.length) {
     const hc = candles[hoverIdx], hx = 10 + hoverIdx * stepX + stepX * 0.5;
     ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle = 'rgba(248,250,252,0.35)';
@@ -2122,10 +2295,9 @@ function renderChart(m) {
     }
     ctx.restore();
     document.getElementById('chart-hover').innerHTML = whaleHover
-      ? `<b class="mag">🐋 WAL ${whaleHover.side}</b> • ${whaleHover.qty.toFixed(2)} (${fmtUsdCompact(whaleHover.usd)}) @ <b>${fmt(whaleHover.price)} $</b> • ${whaleHover.zeit}`
+      ? `<b class="mag">WAL ${whaleHover.side}</b> • ${whaleHover.qty.toFixed(2)} (${fmtUsdCompact(whaleHover.usd)}) @ <b>${fmt(whaleHover.price)} $</b> • ${whaleHover.zeit}`
       : `<b>${hc.t}</b> • O:${fmt(hc.o)} H:${fmt(hc.h)} L:${fmt(hc.l)} C:<b>${fmt(hc.c)}</b> • Δ:${Math.round(hc.d)}`;
   } else {
-    const lastC = candles[candles.length-1];
     document.getElementById('chart-hover').innerHTML = `<b>LIVE (${activeTf.toUpperCase()})</b> • C:<b>${fmt(m.kurs)} $</b>${m.vwap?' • VWAP:'+fmt(m.vwap):''} • Wal-Bubbles: ${symWhales.length}`;
   }
 }
@@ -2173,7 +2345,6 @@ function renderPanel12() {
     return;
   }
 
-  // Interaktives Whale-Radar: 15m Nettoflow + Schwellen-Filter + Klick-Level + 1-Klick-Alarm
   const cutoff = Date.now() - 15 * 60 * 1000;
   const recentW = wsWhales.filter(w => w.tsMs >= cutoff && w.usd >= whaleThreshold);
   const buy15 = recentW.filter(w => w.side === 'BUY').reduce((s, w) => s + w.usd, 0);
@@ -2220,20 +2391,21 @@ function renderAll() {
 
   const t = THEMES[themeIdx];
   const m = DATA.maerkte[activeSym] || DATA.maerkte[SYMBOLS[0]];
-  if (!m) return;
+  if (!m) {
+    document.getElementById('stand-info').textContent = `Warte auf Marktdaten ... • ${DATA.stand || ''}`;
+    return;
+  }
   activeSym = m.symbol;
 
-  // KPI Strip
-  const pnlCls = DATA.gesamt_pnl >= 0 ? 'pos' : 'neg', sign = DATA.gesamt_pnl >= 0 ? '+' : '';
+  const pnlCls = (DATA.gesamt_pnl || 0) >= 0 ? 'pos' : 'neg', sign = (DATA.gesamt_pnl || 0) >= 0 ? '+' : '';
   const mGen = Number(DATA.margin_genutzt || 0), orbPct = Math.round((Number(DATA.orb15_allocation ?? 0.20))*100);
   document.getElementById('kpi-strip').innerHTML = `
     <div class="kpi-card"><span class="kpi-lbl">Konto-Equity</span><span class="kpi-val">${fmt(DATA.gesamt_wert)} $</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Gesamt PnL</span><span class="kpi-val ${pnlCls}">${sign}${fmt(DATA.gesamt_pnl)} $ (${sign}${fmt(DATA.gesamt_pct)}%)</span></div>
     <div class="kpi-card"><span class="kpi-lbl">${mGen>0?'Margin':'Cash-Pool'}</span><span class="kpi-val ${mGen>0?'gld':'acc'}">${mGen>0?'-'+fmt(mGen):fmt(DATA.gesamt_cash)} $</span></div>
     <div class="kpi-card"><span class="kpi-lbl">Split / Broker</span><span class="kpi-val gld">${100-orbPct}/${orbPct}% • ${Number(DATA.aktueller_hebel||0).toFixed(2)}x • ${(DATA.broker_positionen||[]).length}P/${(DATA.broker_open_orders||[]).length}O</span></div>
-    <div class="kpi-card"><span class="kpi-lbl">DD / Alarme</span><span class="kpi-val ${DATA.kill_switch?'neg':(DATA.drawdown_pct<=-8?'gld':'pos')}">${fmt(DATA.drawdown_pct,2)}% • ${(DATA.alerts||[]).length} AL</span></div>`;
+    <div class="kpi-card"><span class="kpi-lbl">DD / Alarme</span><span class="kpi-val ${DATA.kill_switch?'neg':((DATA.drawdown_pct||0)<=-8?'gld':'pos')}">${fmt(DATA.drawdown_pct,2)}% • ${(DATA.alerts||[]).length} AL</span></div>`;
 
-  // Asset Tabs
   const orbSet = new Set(DATA.orb_geschuetzte_symbole || []);
   document.getElementById('asset-tabs').innerHTML = SYMBOLS.map(s => {
     const dot = orbSet.has(s) ? '◈ ' : (DATA.maerkte[s].aktive_pos > 0 ? '● ' : '');
@@ -2247,16 +2419,14 @@ function renderAll() {
   document.getElementById('top-ticker').textContent = `${m.symbol} • ${m.sektor}`;
   updateTopPriceBadge(m);
 
-  // Cloud-Health & Latenz in Fußzeile
   const ageMin = Number(DATA.telemetry_age_min ?? 0);
   const ageTxt = ageMin > 500 ? 'lokal' : `${ageMin}m`;
   const healthHtml = DATA.cloud_stale
     ? `<span class="health-bad">⚠ CLOUD-CRON FEHLT (${ageTxt})</span>`
     : `<span class="pos">API:${DATA.api_latency_ms||0}ms</span> • Cloud:${ageTxt}`;
-  document.getElementById('stand-info').innerHTML = `${healthHtml} • WS:${wsTickCounter} • ${DATA.stand}`;
+  document.getElementById('stand-info').innerHTML = `${healthHtml} • WS:${wsTickCounter} • ${DATA.stand || ''}`;
 
-  // Kachel 1
-  const pocDiff = ((m.kurs - m.poc) / m.poc) * 100, over200 = m.kurs > (m.q2_sma200_d ?? m.kurs);
+  const pocDiff = m.poc ? ((m.kurs - m.poc) / m.poc) * 100 : 0, over200 = m.kurs > (m.q2_sma200_d ?? m.kurs);
   const verwaltungTxt = m.aktive_pos > 0 ? 'VERWALTET (v8)' : (orbSet.has(m.symbol) ? 'GESCHÜTZT (ORB15)' : 'BEOBACHTET');
   document.getElementById('p1-badge').textContent = over200 ? '> SMA200' : '< SMA200';
   document.getElementById('panel-1').innerHTML = `
@@ -2276,7 +2446,6 @@ function renderAll() {
     <div class="bar-row"><div class="bar-label"><span>vPOC-Abst. / Cat-SL</span><span class="${pocDiff>=0?'pos':'neg'}" style="font-weight:800">${pocDiff>=0?'+':''}${fmt(pocDiff)}% | -${fmt(m.q2_cat_sl_pct,1)}%</span></div>
       <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100,Math.max(10,50+pocDiff*15))}%;background:${t.accent}"></div></div></div>`;
 
-  // Kachel 3: Footprint
   document.getElementById('p3-poc').textContent = `POC ${fmt(m.poc)}`;
   const fp = m.footprint || [], tBuy = fp.reduce((s,b)=>s+Number(b.buy_vol||0),0), tSell = fp.reduce((s,b)=>s+Number(b.sell_vol||0),0);
   const tVol = Math.max(1, tBuy+tSell), maxB = Math.max(...fp.map(b=>Math.max(b.buy_vol,b.sell_vol)), 1);
@@ -2293,7 +2462,6 @@ function renderAll() {
         <span class="${isI?'fp-imb':(b.delta>=0?'pos':'neg')}" style="text-align:right;font-weight:800">${b.delta>=0?'+':''}${Math.round(b.delta)}</span></div>`;
     }).join('')}`;
 
-  // Kachel 4: Positionen, Orders & Alarme
   const bPos = DATA.broker_positionen || [], bOrd = DATA.broker_open_orders || [], alList = DATA.alerts || [];
   document.getElementById('panel-4').innerHTML = `
     <div class="kv"><span class="mut">ORB15-TOPF (${orbPct}%)</span><span class="gld" style="font-weight:800">${fmt(DATA.orb15_topf_usd,0)} $</span></div>
@@ -2304,12 +2472,10 @@ function renderAll() {
     <div class="sec-title">PREIS-ALARME (${alList.length})</div>
     ${alList.length===0?'<div class="mut" style="font-size:8.5px">Befehl: <code>ALERT QQQ 515</code> oder 🔔 bei Wal.</div>':alList.map(a=>`<div class="kv" style="font-size:8.8px"><span class="acc" style="cursor:pointer" onclick="selectAsset('${a.symbol}')">🔔 <b>${a.symbol}</b> ${a.dir==='ABOVE'?'▲':'▼'} ${fmt(a.price)}$</span><button class="x-btn" onclick="deletePriceAlert('${a.id}')">×</button></div>`).join('')}`;
 
-  // Kachel 5: Wände
-  const nahC = m.waende.filter(w=>Math.abs(Number(w.abstand_pct||0))<=0.5).length;
-  document.getElementById('p5-count').textContent = `${m.waende.length} AKTIV • ${nahC} NAH`;
-  document.getElementById('panel-5').innerHTML = `<table><tr><th>Typ</th><th>Quelle</th><th>Mitte</th><th>Abst.</th><th>Str</th></tr>${m.waende.map(w=>{const n=Math.abs(Number(w.abstand_pct||0))<=0.5;return `<tr style="${n?'background:rgba(56,189,248,0.10)':''}"><td><span class="${w.typ==='Sup'?'pill-ok':'pill-warn'}">${w.typ}</span></td><td>${w.quelle}${n?' <span class="pill-info">NAH</span>':''}</td><td style="font-weight:700">${fmt(w.mitte)}</td><td class="${w.abstand_pct>=0?'neg':'pos'}">${w.abstand_pct>=0?'+':''}${fmt(w.abstand_pct)}%</td><td class="gld">${'●'.repeat(w.staerke)}</td></tr>`;}).join('')}</table>`;
+  const nahC = (m.waende||[]).filter(w=>Math.abs(Number(w.abstand_pct||0))<=0.5).length;
+  document.getElementById('p5-count').textContent = `${(m.waende||[]).length} AKTIV • ${nahC} NAH`;
+  document.getElementById('panel-5').innerHTML = `<table><tr><th>Typ</th><th>Quelle</th><th>Mitte</th><th>Abst.</th><th>Str</th></tr>${(m.waende||[]).map(w=>{const n=Math.abs(Number(w.abstand_pct||0))<=0.5;return `<tr style="${n?'background:rgba(56,189,248,0.10)':''}"><td><span class="${w.typ==='Sup'?'pill-ok':'pill-warn'}">${w.typ}</span></td><td>${w.quelle}${n?' <span class="pill-info">NAH</span>':''}</td><td style="font-weight:700">${fmt(w.mitte)}</td><td class="${w.abstand_pct>=0?'neg':'pos'}">${w.abstand_pct>=0?'+':''}${fmt(w.abstand_pct)}%</td><td class="gld">${'●'.repeat(w.staerke)}</td></tr>`;}).join('')}</table>`;
 
-  // Kachel 6: Sparklines + Equity ODER Underwater-Drawdown
   const eq = DATA.equity_punkte || [100000];
   let chartSvgHtml = '';
   if (panel6Mode === 'DD') {
@@ -2330,11 +2496,10 @@ function renderAll() {
   }
   const spSyms = ['BTC/USD','QQQ','DIA','IBIT','GLD','NVDA'].filter(s=>DATA.maerkte[s]);
   document.getElementById('panel-6').innerHTML = `
-    <div class="gauges">${gaugeSvg(DATA.win_rate,`${DATA.win_rate}%`,'Win-Rate',t.green)}${gaugeSvg(DATA.hebel_auslastung_pct??0,`${Number(DATA.aktueller_hebel||0).toFixed(2)}x`,`Hebel/${Number(DATA.max_overnight_hebel||1).toFixed(1)}x`,t.cyan)}${gaugeSvg(m.treiber_score,`${m.treiber_score}%`,'Score',t.gold)}</div>
+    <div class="gauges">${gaugeSvg(DATA.win_rate||0,`${DATA.win_rate||0}%`,'Win-Rate',t.green)}${gaugeSvg(DATA.hebel_auslastung_pct??0,`${Number(DATA.aktueller_hebel||0).toFixed(2)}x`,`Hebel/${Number(DATA.max_overnight_hebel||1).toFixed(1)}x`,t.cyan)}${gaugeSvg(m.treiber_score||0,`${m.treiber_score||0}%`,'Score',t.gold)}</div>
     ${chartSvgHtml}
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px;margin-top:4px;">${spSyms.map(s=>miniSparkSvg(s,t.green,t.red)).join('')}</div>`;
 
-  // Kachel 7: Fokus / Journal ODER 80/20 Strategie-Statistik
   if (panel7Tab === 'STATS') {
     const st = DATA.journal_stats || {total:0,pf:0,wr:0,exp:0,avg_w:0,avg_l:0,v8_pnl:0,orb_pnl:0,by_strat:[]};
     document.getElementById('panel-7').innerHTML = `
@@ -2351,11 +2516,10 @@ function renderAll() {
     document.getElementById('panel-7').innerHTML = `
       <div class="sec-title" style="margin-top:0">ORB15 FOKUS-UPDATE</div>
       <div class="focus-grid">${fl.map(s=>{const fm=DATA.maerkte[s],c=fm.chg_24h??0;return `<div class="focus-card" onclick="selectAsset('${s}')"><div><div style="font-weight:800;color:var(--accent);font-size:8.8px">${s}</div><div style="font-weight:800;font-size:9.8px">${fmt(fm.kurs)}</div></div><div class="${c>=0?'pos':'neg'}" style="font-weight:800;font-size:8.8px">${c>=0?'▲':'▼'} ${Math.abs(c).toFixed(2)}%</div></div>`;}).join('')}</div>
-      <div class="sec-title">TRADE-JOURNAL (${DATA.journal.length})</div>
-      ${DATA.journal.length===0?'<div class="mut" style="font-size:8.8px">Noch keine abgeschlossenen Trades.</div>':`<table><tr><th>Zeit</th><th>Markt</th><th>Exit</th><th>PnL</th></tr>${DATA.journal.slice(0,10).map(j=>`<tr title="${j.grund}"><td class="mut">${j.zeit}</td><td><span class="${j.tag==='TP'?'pill-gold':(j.pnl_usd>=0?'pill-ok':'pill-warn')}">${j.symbol}</span></td><td>${fmt(j.ausstieg)}</td><td class="${j.pnl_usd>=0?'pos':'neg'}" style="font-weight:800">${j.pnl_usd>=0?'+':''}${fmt(j.pnl_usd)}</td></tr>`).join('')}</table>`}`;
+      <div class="sec-title">TRADE-JOURNAL (${(DATA.journal||[]).length})</div>
+      ${!(DATA.journal||[]).length?'<div class="mut" style="font-size:8.8px">Noch keine abgeschlossenen Trades.</div>':`<table><tr><th>Zeit</th><th>Markt</th><th>Exit</th><th>PnL</th></tr>${(DATA.journal||[]).slice(0,10).map(j=>`<tr title="${j.grund}"><td class="mut">${j.zeit}</td><td><span class="${j.tag==='TP'?'pill-gold':(j.pnl_usd>=0?'pill-ok':'pill-warn')}">${j.symbol}</span></td><td>${fmt(j.ausstieg)}</td><td class="${j.pnl_usd>=0?'pos':'neg'}" style="font-weight:800">${j.pnl_usd>=0?'+':''}${fmt(j.pnl_usd)}</td></tr>`).join('')}</table>`}`;
   }
 
-  // Kachel 8: Radar + Dynamischer 23-Ticker ORB15-Scanner (jeder Ticker anklickbar!)
   if (radarFilter === 'ORB15') {
     const sc = DATA.orb15_scanner || {date:'-',status:'Lädt...',rows:[]};
     document.getElementById('panel-8').innerHTML = `
@@ -2375,11 +2539,10 @@ function renderAll() {
       : `<table><tr><th>Markt / Engine</th><th>Status</th><th>D1-Diagnose</th></tr>${rad.map(r=>`<tr class="clickable" style="${r.symbol===activeSym?'background:var(--accent-soft)':(r.badge==='SIGNAL!'?'background:rgba(251,191,36,0.09)':'')}" onclick="loadAndSelectSymbol('${r.symbol}')" title="${r.full_info}"><td style="font-weight:800;color:${DATA.maerkte[r.symbol]?'var(--cyan)':'var(--text)'};white-space:nowrap">${r.symbol} <span class="mut" style="font-size:7.8px">${r.strategie.replace('_LONG','')}</span></td><td><span class="${r.cls}">${r.badge}</span></td><td class="mut" style="font-size:8.6px">${r.info}</td></tr>`).join('')}</table>`;
   }
 
-  // Kachel 9: Treiber
-  document.getElementById('p9-score').textContent = `${m.treiber_score}/100`;
+  document.getElementById('p9-score').textContent = `${m.treiber_score||0}/100`;
   document.getElementById('panel-9').innerHTML = `
     <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">
-      ${gaugeSvg(m.treiber_score, m.treiber_score>=70?'BULL':(m.treiber_score<=35?'BEAR':'NEUTRAL'), m.symbol, m.treiber_score>=70?t.green:(m.treiber_score<=35?t.red:t.gold))}
+      ${gaugeSvg(m.treiber_score||0, (m.treiber_score||0)>=70?'BULL':((m.treiber_score||0)<=35?'BEAR':'NEUTRAL'), m.symbol, (m.treiber_score||0)>=70?t.green:((m.treiber_score||0)<=35?t.red:t.gold))}
       <div style="flex:1">
         <div class="kv"><span class="mut">D1 EMA21</span><span class="${m.daily_trend_ok?'pos':'neg'}" style="font-weight:800">${m.daily_trend_ok?'ÜBER ▲':'UNTER ▼'}</span></div>
         <div class="kv"><span class="mut">EMA 9/21</span><span class="${m.ema9>m.ema21?'pos':'neg'}" style="font-weight:800">${m.ema9>m.ema21?'BULL':'BEAR'}</span></div>
@@ -2387,18 +2550,16 @@ function renderAll() {
       </div></div>
     <table><tr><th>1H</th><th>4H</th><th>24H</th><th>Cat-SL</th></tr><tr><td class="${m.chg_1h>=0?'pos':'neg'}" style="font-weight:700">${m.chg_1h}%</td><td class="${m.chg_4h>=0?'pos':'neg'}" style="font-weight:700">${m.chg_4h}%</td><td class="${m.chg_24h>=0?'pos':'neg'}" style="font-weight:700">${m.chg_24h}%</td><td class="gld" style="font-weight:800">-${m.q2_cat_sl_pct??6}%</td></tr></table>`;
 
-  // Kachel 10
   renderPanel10(m);
 
-  // Kachel 11: Makro / Cluster
   if (panel11Tab === 'CLUSTER') {
     const cl = DATA.cluster_risiko || [];
-    document.getElementById('panel-11').innerHTML = `<div class="kv" style="margin-bottom:3px;"><span class="mut">v8-BASIS (80%)</span><span class="acc" style="font-weight:800">${fmt(DATA.gesamt_wert*(1-(DATA.orb15_allocation??0.2)),0)} $</span></div>` +
+    document.getElementById('panel-11').innerHTML = `<div class="kv" style="margin-bottom:3px;"><span class="mut">v8-BASIS (80%)</span><span class="acc" style="font-weight:800">${fmt((DATA.gesamt_wert||0)*(1-(DATA.orb15_allocation??0.2)),0)} $</span></div>` +
       cl.map(c => { const col = c.fill_pct>=80?t.red:(c.fill_pct>=50?t.gold:t.green);
         return `<div class="bar-row"><div class="bar-label"><span style="font-weight:700">${c.cluster}<span class="mut" style="font-size:7.8px">${c.symbols.length?' ('+c.symbols.join(',')+')':''}</span></span><span style="color:${col};font-weight:800">${c.used_pct}%/${c.cap_pct}%</span></div><div class="bar-bg"><div class="bar-fill" style="width:${Math.max(2,c.fill_pct)}%;background:${col}"></div></div></div>`;
       }).join('');
   } else {
-    const mk = DATA.makro || {dxy:DATA.dxy,vix:{kurs:0,regime:'-'},us10y:{kurs:0},fng:{value:50,label:'-'}};
+    const mk = DATA.makro || {dxy:DATA.dxy||{kurs:100,sma50:100,makro_ok:true},vix:{kurs:0,regime:'-'},us10y:{kurs:0},fng:{value:50,label:'-'}};
     const ddA = Math.abs(Math.min(0, Number(DATA.drawdown_pct||0)));
     document.getElementById('panel-11').innerHTML = `
       <div class="kv"><span class="mut">DXY / SMA50</span><span class="${mk.dxy.makro_ok?'pos':'neg'}" style="font-weight:800">${mk.dxy.kurs} / ${mk.dxy.sma50}</span></div>
@@ -2409,8 +2570,8 @@ function renderAll() {
         <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(3,Math.min(100,(ddA/21.5)*100))}%;background:${ddA>=10?t.red:(ddA>=5?t.gold:t.green)}"></div></div></div>`;
   }
 
-  // Kachel 12
   renderPanel12();
+  syncSipSubscriptions();
 
   Object.entries(scrollState).forEach(([id, top]) => { const el = document.getElementById(id); if (el) el.scrollTop = top; });
   renderActiveChartView();
@@ -2439,7 +2600,7 @@ document.addEventListener('keydown', e => {
   }
   if (e.key === 'F1') { e.preventDefault(); handleCommand('HELP'); }
   if (e.key === 'F2') { e.preventDefault(); showEmas = !showEmas; renderActiveChartView(); }
-  if (e.key === 'F3') { e.preventDefault(); selectAsset(SYMBOLS[(SYMBOLS.indexOf(activeSym)+1)%SYMBOLS.length]); }
+  if (e.key === 'F3') { e.preventDefault(); if (SYMBOLS.length) selectAsset(SYMBOLS[(SYMBOLS.indexOf(activeSym)+1)%SYMBOLS.length]); }
   if (e.key === 'F4') { e.preventDefault(); const o=['5m','15m','1h','4h']; setTf(o[(o.indexOf(activeTf)+1)%o.length]); }
   if (e.key === 'F5') { e.preventDefault(); cmdInput.focus(); }
   if (e.key === 'F6') { e.preventDefault(); toggleQuad(); }
@@ -2452,12 +2613,14 @@ document.addEventListener('keydown', e => {
 
 window.addEventListener('resize', () => renderActiveChartView());
 
-// Gespeicherte UI-Zustände beim Start anwenden
 applyThemeUi();
 document.getElementById('sound-label').textContent = `Ping: ${soundEnabled ? 'AN' : 'AUS'}`;
 ['5m','15m','1h','4h'].forEach(k => document.getElementById('tf-'+k).classList.toggle('active', k===activeTf));
 setPanel6Mode(panel6Mode); setPanel7Tab(panel7Tab); setPanel11Tab(panel11Tab); setEventTab(eventTab); setRadarFilter(radarFilter);
+renderAll();
 connectCryptoWebSocket();
+connectAlpacaSipWebSocket();
+fetchLiveTick();
 </script>
 </body>
 </html>
@@ -2487,8 +2650,14 @@ class LiveTerminalHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/" or self.path.startswith("/index.html"):
             with _LIVE_SNAPSHOT_LOCK:
-                initial_json = _LIVE_SNAPSHOT_JSON.decode("utf-8")
-            html = HTML_TEMPLATE.replace('"__DATA_JSON__"', initial_json).encode("utf-8")
+                initial_json = (_LIVE_SNAPSHOT_JSON.decode("utf-8") or "{}").replace("</", "<\\/")
+            html = (
+                HTML_TEMPLATE
+                .replace('"__DATA_JSON__"', initial_json)
+                .replace('"__ALPACA_KEY__"', json.dumps(ALPACA_KEY or ""))
+                .replace('"__ALPACA_SECRET__"', json.dumps(ALPACA_SECRET or ""))
+                .encode("utf-8")
+            )
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
