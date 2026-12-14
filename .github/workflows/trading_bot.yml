@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: trading-bot-state
+  cancel-in-progress: false
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
@@ -15,6 +19,17 @@ jobs:
     steps:
       - name: Repository laden
         uses: actions/checkout@v4
+
+      - name: Bot-State von bot-state Branch laden
+        run: |
+          git fetch origin +refs/heads/bot-state:refs/remotes/origin/bot-state 2>/dev/null || true
+          if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
+            for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json orb_state.json; do
+              if git cat-file -e "origin/bot-state:$f" 2>/dev/null; then
+                git show "origin/bot-state:$f" > "$f"
+              fi
+            done
+          fi
 
       - name: Python 3.12 einrichten
         uses: actions/setup-python@v5
@@ -31,17 +46,32 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python alpaca_trader.py
 
-      - name: Sync Bot State
+      - name: Sync Bot State auf bot-state Branch
         run: |
-          git config user.name "quant-bot"
-          git config user.email "bot@users.noreply.github.com"
-          for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json; do
+          set -e
+          STATE_DIR="/tmp/bot-state"
+          rm -rf "$STATE_DIR"
+          git fetch origin +refs/heads/bot-state:refs/remotes/origin/bot-state 2>/dev/null || true
+
+          if git rev-parse --verify origin/bot-state >/dev/null 2>&1; then
+            git worktree add -B bot-state "$STATE_DIR" origin/bot-state
+          else
+            git worktree add --detach "$STATE_DIR"
+            git -C "$STATE_DIR" checkout --orphan bot-state
+            git -C "$STATE_DIR" rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          for f in alpaca_account.json alpaca_journal.csv bot_telemetry.json orb_state.json; do
             if [ -f "$f" ]; then
-              git add -f "$f"
+              cp "$f" "$STATE_DIR/$f"
             fi
           done
+
+          cd "$STATE_DIR"
+          git config user.name "quant-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A
           if ! git diff --cached --quiet; then
             git commit -m "chore: sync quant v8 state"
-            git pull --rebase -X theirs
-            git push
+            git push origin bot-state
           fi
