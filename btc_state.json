@@ -4,11 +4,37 @@
   "equity": 10000.0,
   "peak_equity": 10000.0,
   "total_funding_usd": 0.0,
-  "last_processed_2h_ts": "2026-12-15T04:00:00+00:00",
+  "last_processed_2h_ts": "2026-12-15T06:00:00+00:00",
   "last_funding_ts": null,
   "positions": {
-    "trend4h": null,
-    "swing2h": null
+    "trend4h": {
+      "side": -1,
+      "qty": 0.02849912489606037,
+      "entry_px": 44125.203194,
+      "open_fee": 0.7545178061339087,
+      "risk_usd": 67.5,
+      "fund_usd": 0.0,
+      "sl": 46493.69697218373,
+      "r_px": 2368.4937781837293,
+      "ext": 44134.03,
+      "bars": 0,
+      "be_active": false,
+      "opened_at": "2026-12-15T06:00:00+00:00"
+    },
+    "swing2h": {
+      "side": -1,
+      "qty": 0.04486565666323333,
+      "entry_px": 44125.203194,
+      "open_fee": 1.1878237300184464,
+      "risk_usd": 67.49999999999999,
+      "fund_usd": 0.0,
+      "sl": 45629.694714243706,
+      "r_px": 1504.4915202437041,
+      "ext": 44134.03,
+      "bars": 0,
+      "be_active": false,
+      "opened_at": "2026-12-15T06:00:00+00:00"
+    }
   },
   "stats": {
     "trades": 0,
@@ -16,16 +42,16 @@
     "sum_r": 0.0
   },
   "telemetry": {
-    "updated_at": "2026-12-15T07:52:49.452378+00:00",
-    "btc_price": 44458.47,
-    "mtm_equity": 10000.0,
-    "return_pct": 0.0,
-    "drawdown_pct": 0.0,
-    "regime": "CHOP",
+    "updated_at": "2026-12-15T09:58:31.808578+00:00",
+    "btc_price": 44134.03,
+    "mtm_equity": 9997.41,
+    "return_pct": -0.03,
+    "drawdown_pct": -0.03,
+    "regime": "TREND",
     "macro_4h": "BEAR",
-    "er_4h": 0.202,
-    "er_2h": 0.71,
-    "ann_vol_pct": 78.1,
+    "er_4h": 0.355,
+    "er_2h": 0.726,
+    "ann_vol_pct": 77.8,
     "fund_z": 0.0
   }
 }
