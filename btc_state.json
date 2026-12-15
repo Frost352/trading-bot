@@ -1,10 +1,10 @@
 {
   "strategy": "BTC Core-Duo Variante C (Trend4h + Swing2h)",
   "start_equity": 10000.0,
-  "equity": 10000.0,
+  "equity": 9929.674165631877,
   "peak_equity": 10000.0,
   "total_funding_usd": 0.0,
-  "last_processed_2h_ts": "2026-12-15T10:00:00+00:00",
+  "last_processed_2h_ts": "2026-12-15T12:00:00+00:00",
   "last_funding_ts": null,
   "positions": {
     "trend4h": {
@@ -17,40 +17,27 @@
       "sl": 46493.69697218373,
       "r_px": 2368.4937781837293,
       "ext": 43776.56,
-      "bars": 2,
+      "bars": 3,
       "be_active": false,
       "opened_at": "2026-12-15T06:00:00+00:00"
     },
-    "swing2h": {
-      "side": -1,
-      "qty": 0.04486565666323333,
-      "entry_px": 44125.203194,
-      "open_fee": 1.1878237300184464,
-      "risk_usd": 67.49999999999999,
-      "fund_usd": 0.0,
-      "sl": 45629.694714243706,
-      "r_px": 1504.4915202437041,
-      "ext": 43776.56,
-      "bars": 2,
-      "be_active": false,
-      "opened_at": "2026-12-15T06:00:00+00:00"
-    }
+    "swing2h": null
   },
   "stats": {
-    "trades": 0,
+    "trades": 1,
     "wins": 0,
-    "sum_r": 0.0
+    "sum_r": -1.04186421286107
   },
   "telemetry": {
-    "updated_at": "2026-12-15T13:35:45.527011+00:00",
-    "btc_price": 45349.48,
-    "mtm_equity": 9908.24,
-    "return_pct": -0.92,
-    "drawdown_pct": -0.92,
+    "updated_at": "2026-12-15T15:37:59.415993+00:00",
+    "btc_price": 45808.68,
+    "mtm_equity": 9880.94,
+    "return_pct": -1.19,
+    "drawdown_pct": -1.19,
     "regime": "CHOP",
     "macro_4h": "BEAR",
     "er_4h": 0.244,
-    "er_2h": 0.367,
+    "er_2h": 0.22,
     "ann_vol_pct": 78.3,
     "fund_z": 0.0
   }
