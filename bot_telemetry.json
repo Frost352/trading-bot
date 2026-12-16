@@ -1,22 +1,22 @@
 {
-  "aktualisiert": "2026-12-16 18:25:30 MEZ",
+  "aktualisiert": "2026-12-16 18:26:49 MEZ",
   "engine": "Quant v8 (80%) + ORB15 Intraday (19%)",
   "us_markt_offen": true,
   "session_24_5_aktiv": true,
   "session_name": "US-Hauptb\u00f6rse (15:30\u201322:00 MEZ)",
-  "broker_equity": 90109.6,
+  "broker_equity": 90110.46,
   "broker_cash": 75614.05,
-  "broker_regt_bp": 165723.65,
+  "broker_regt_bp": 165724.51,
   "broker_positionen": [
     {
       "symbol": "XLP",
       "side": "long",
       "qty": 82.0,
       "avg_entry": 87.11,
-      "current_price": 88.32,
-      "market_value": 7242.24,
-      "unrealized_pl": 98.94,
-      "unrealized_plpc": 1.39
+      "current_price": 88.33,
+      "market_value": 7243.06,
+      "unrealized_pl": 99.76,
+      "unrealized_plpc": 1.4
     },
     {
       "symbol": "XLV",
@@ -24,14 +24,14 @@
       "qty": 41.0,
       "avg_entry": 173.8,
       "current_price": 176.91,
-      "market_value": 7253.31,
-      "unrealized_pl": 127.51,
+      "market_value": 7253.35,
+      "unrealized_pl": 127.55,
       "unrealized_plpc": 1.79
     }
   ],
   "orb_geschuetzte_symbole": [],
-  "portfolio_wert": 90109.6,
-  "portfolio_pnl": -9890.4,
+  "portfolio_wert": 90110.46,
+  "portfolio_pnl": -9889.54,
   "portfolio_pct": -9.89,
   "aktueller_hebel": 0.16,
   "max_overnight_hebel": 1.0,
@@ -51,16 +51,16 @@
       "poc": 46771.21769205729,
       "val": 44797.57552083333,
       "vah": 48512.666666666664,
-      "delta": 2691281240.704624,
-      "rel_vol": 3.244594824592388,
-      "sma100": 49487.4231640625,
+      "delta": 1437523351.7603002,
+      "rel_vol": 3.2530918959638595,
+      "sma100": 49486.876953125,
       "daily_ema21": 51504.08,
       "daily_trend_ok": false,
       "vol20_pct": 5.05,
       "dyn_sl_pct": 0.12,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 5.05% | Cat-SL 12.0%",
-      "absorption_pct": 90.7,
+      "absorption_pct": 83.7,
       "naechste_wid_pct": 4.31,
       "waende": [
         {
@@ -106,7 +106,7 @@
       ]
     },
     "ETH/USD": {
-      "kurs": 1314.376,
+      "kurs": 1313.8,
       "quelle": "Alpaca Crypto 24/7",
       "zeit": "2026-12-16 16:00:00",
       "is_crypto": true,
@@ -114,24 +114,24 @@
       "poc": 1472.302353752984,
       "val": 1376.3210991753472,
       "vah": 1490.07666015625,
-      "delta": 46444147.27125975,
-      "rel_vol": 1.9238362892687417,
-      "sma100": 1489.044903564453,
+      "delta": -72464627.15281169,
+      "rel_vol": 1.9373765445786801,
+      "sma100": 1489.0368041992188,
       "daily_ema21": 1532.97,
       "daily_trend_ok": false,
       "vol20_pct": 4.14,
       "dyn_sl_pct": 0.12,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 4.14% | Cat-SL 12.0%",
-      "absorption_pct": 75.1,
-      "naechste_wid_pct": 4.71,
+      "absorption_pct": 72.2,
+      "naechste_wid_pct": 4.76,
       "waende": [
         {
           "typ": "Sup",
           "quelle": "4h-Low (12)",
           "spanne": "1,301.30 - 1,305.20",
           "mitte": 1303.25,
-          "abstand_pct": -0.85,
+          "abstand_pct": -0.8,
           "staerke": 3
         },
         {
@@ -139,7 +139,7 @@
           "quelle": "VP-VAL",
           "spanne": "1,374.26 - 1,378.39",
           "mitte": 1376.32,
-          "abstand_pct": 4.71,
+          "abstand_pct": 4.76,
           "staerke": 4
         },
         {
@@ -147,7 +147,7 @@
           "quelle": "4h-High (12)",
           "spanne": "1,446.39 - 1,450.73",
           "mitte": 1448.56,
-          "abstand_pct": 10.21,
+          "abstand_pct": 10.26,
           "staerke": 3
         },
         {
@@ -155,7 +155,7 @@
           "quelle": "VP-POC",
           "spanne": "1,470.09 - 1,474.51",
           "mitte": 1472.3,
-          "abstand_pct": 12.02,
+          "abstand_pct": 12.06,
           "staerke": 5
         },
         {
@@ -163,7 +163,7 @@
           "quelle": "VP-VAH",
           "spanne": "1,487.84 - 1,492.31",
           "mitte": 1490.08,
-          "abstand_pct": 13.37,
+          "abstand_pct": 13.42,
           "staerke": 4
         },
         {
@@ -171,7 +171,7 @@
           "quelle": "4h-High (36)",
           "spanne": "1,493.94 - 1,498.42",
           "mitte": 1496.18,
-          "abstand_pct": 13.83,
+          "abstand_pct": 13.88,
           "staerke": 4
         }
       ]
@@ -185,16 +185,16 @@
       "poc": 55.57826405101352,
       "val": 54.78013902240329,
       "vah": 56.90847243203057,
-      "delta": 19907235.40211525,
-      "rel_vol": 0.5045052866809263,
-      "sma100": 61.50490013122558,
-      "daily_ema21": 62.06,
+      "delta": 11461042.186161362,
+      "rel_vol": 0.5057612016991879,
+      "sma100": 61.504000129699705,
+      "daily_ema21": 62.05,
       "daily_trend_ok": false,
       "vol20_pct": 4.75,
       "dyn_sl_pct": 0.12,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 4.75% | Cat-SL 12.0%",
-      "absorption_pct": 50.5,
+      "absorption_pct": 41.4,
       "naechste_wid_pct": 2.07,
       "waende": [
         {
@@ -248,7 +248,7 @@
       ]
     },
     "NVDA": {
-      "kurs": 119.765,
+      "kurs": 119.79,
       "quelle": "Alpaca Live",
       "zeit": "2026-12-16 08:00:00",
       "is_crypto": false,
@@ -256,24 +256,24 @@
       "poc": 129.84437614440918,
       "val": 125.33666734483506,
       "vah": 132.71291810777453,
-      "delta": -176734242.2240259,
-      "rel_vol": 8.443806865657944,
-      "sma100": 145.89278612329102,
-      "daily_ema21": 142.07,
+      "delta": -169816687.74857038,
+      "rel_vol": 8.445151953971497,
+      "sma100": 145.89298616601562,
+      "daily_ema21": 142.08,
       "daily_trend_ok": false,
       "vol20_pct": 8.62,
       "dyn_sl_pct": 0.12,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 8.62% | Cat-SL 12.0%",
-      "absorption_pct": 52.8,
-      "naechste_wid_pct": 4.65,
+      "absorption_pct": 53.1,
+      "naechste_wid_pct": 4.63,
       "waende": [
         {
           "typ": "Sup",
           "quelle": "4h-Low (12)",
           "spanne": "117.95 - 118.31",
           "mitte": 118.13,
-          "abstand_pct": -1.37,
+          "abstand_pct": -1.39,
           "staerke": 3
         },
         {
@@ -281,7 +281,7 @@
           "quelle": "VP-VAL",
           "spanne": "125.15 - 125.52",
           "mitte": 125.34,
-          "abstand_pct": 4.65,
+          "abstand_pct": 4.63,
           "staerke": 4
         },
         {
@@ -289,7 +289,7 @@
           "quelle": "VP-POC",
           "spanne": "129.65 - 130.04",
           "mitte": 129.84,
-          "abstand_pct": 8.42,
+          "abstand_pct": 8.39,
           "staerke": 5
         },
         {
@@ -297,7 +297,7 @@
           "quelle": "VP-VAH",
           "spanne": "132.51 - 132.91",
           "mitte": 132.71,
-          "abstand_pct": 10.81,
+          "abstand_pct": 10.79,
           "staerke": 4
         },
         {
@@ -305,7 +305,7 @@
           "quelle": "4h-High (36)",
           "spanne": "152.10 - 152.56",
           "mitte": 152.33,
-          "abstand_pct": 27.19,
+          "abstand_pct": 27.16,
           "staerke": 4
         }
       ]
@@ -319,16 +319,16 @@
       "poc": 645.9898194444445,
       "val": 635.3296388888889,
       "vah": 652.8875833333333,
-      "delta": -62866196.930130854,
-      "rel_vol": 10.133955407016536,
-      "sma100": 653.4557797236328,
-      "daily_ema21": 650.29,
+      "delta": -60955636.94148433,
+      "rel_vol": 10.134721844978031,
+      "sma100": 653.4569796748046,
+      "daily_ema21": 650.3,
       "daily_trend_ok": false,
       "vol20_pct": 2.61,
       "dyn_sl_pct": 0.0912,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 2.61% | Cat-SL 9.1%",
-      "absorption_pct": 77.7,
+      "absorption_pct": 78.4,
       "naechste_wid_pct": 139.54,
       "waende": [
         {
@@ -382,7 +382,7 @@
       ]
     },
     "GLD": {
-      "kurs": 331.78,
+      "kurs": 331.92,
       "quelle": "Alpaca Live",
       "zeit": "2026-12-16 08:00:00",
       "is_crypto": false,
@@ -390,24 +390,24 @@
       "poc": 344.5172430555555,
       "val": 339.90175,
       "vah": 355.007,
-      "delta": -3884203.361345551,
-      "rel_vol": 2.861829462321556,
-      "sma100": 341.6422543349609,
+      "delta": -3685671.8372477842,
+      "rel_vol": 2.888341598699944,
+      "sma100": 341.6436541762695,
       "daily_ema21": 343.48,
       "daily_trend_ok": false,
       "vol20_pct": 2.08,
       "dyn_sl_pct": 0.0729,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 2.08% | Cat-SL 7.3%",
-      "absorption_pct": 48.5,
-      "naechste_wid_pct": 2.45,
+      "absorption_pct": 50.8,
+      "naechste_wid_pct": 2.4,
       "waende": [
         {
           "typ": "Sup",
           "quelle": "4h-Low (12)",
           "spanne": "330.44 - 331.44",
           "mitte": 330.94,
-          "abstand_pct": -0.25,
+          "abstand_pct": -0.3,
           "staerke": 3
         },
         {
@@ -415,7 +415,7 @@
           "quelle": "VP-VAL",
           "spanne": "339.39 - 340.41",
           "mitte": 339.9,
-          "abstand_pct": 2.45,
+          "abstand_pct": 2.4,
           "staerke": 4
         },
         {
@@ -423,7 +423,7 @@
           "quelle": "4h-High (12)",
           "spanne": "341.48 - 342.50",
           "mitte": 341.99,
-          "abstand_pct": 3.08,
+          "abstand_pct": 3.03,
           "staerke": 3
         },
         {
@@ -431,7 +431,7 @@
           "quelle": "VP-POC",
           "spanne": "344.00 - 345.03",
           "mitte": 344.52,
-          "abstand_pct": 3.84,
+          "abstand_pct": 3.8,
           "staerke": 5
         },
         {
@@ -439,7 +439,7 @@
           "quelle": "VP-VAH",
           "spanne": "354.47 - 355.54",
           "mitte": 355.01,
-          "abstand_pct": 7.0,
+          "abstand_pct": 6.96,
           "staerke": 4
         },
         {
@@ -447,7 +447,7 @@
           "quelle": "4h-High (36)",
           "spanne": "367.33 - 368.43",
           "mitte": 367.88,
-          "abstand_pct": 10.88,
+          "abstand_pct": 10.83,
           "staerke": 4
         }
       ]
@@ -461,16 +461,16 @@
       "poc": 40.752826388888884,
       "val": 38.80535277777777,
       "vah": 42.08530833333333,
-      "delta": -4732098.783255862,
-      "rel_vol": 1.592962219818479,
-      "sma100": 40.573117965576174,
+      "delta": -4664918.863193622,
+      "rel_vol": 1.574412776248726,
+      "sma100": 40.57331797015381,
       "daily_ema21": 40.81,
       "daily_trend_ok": false,
       "vol20_pct": 3.91,
       "dyn_sl_pct": 0.12,
       "vp_delta_ok": false,
       "vp_status": "Quant v8 (1.0x) | Vol20 3.91% | Cat-SL 12.0%",
-      "absorption_pct": 51.1,
+      "absorption_pct": 52.4,
       "naechste_wid_pct": 3.16,
       "waende": [
         {
