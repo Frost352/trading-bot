@@ -1,7 +1,7 @@
 {
   "engine_version": "quant_v8_etf_live",
   "startkapital": 100000.0,
-  "cash_pool": 89720.97,
+  "cash_pool": 86038.47,
   "peak_equity": 100000.0,
   "kill_switch": false,
   "letzter_check_us": "2026-12-28",
@@ -15,7 +15,16 @@
     },
     "SPY | TREND_LONG": {
       "cash": 0.0,
-      "position": null,
+      "position": {
+        "entry_time": "2026-12-28 15:35:43 MEZ",
+        "entry_price": 736.44,
+        "units": 5.0,
+        "investiert_usd": 3682.2,
+        "trailing_sl": 699.62,
+        "cat_stop": 699.62,
+        "tage_gehalten": 0,
+        "teilgewinn_genommen": false
+      },
       "trades": 0
     },
     "QQQ | RSI2_LONG": {
@@ -149,12 +158,12 @@
       "trades": 0
     },
     "GLD | TREND_LONG": {
-      "cash": 22430.25,
+      "cash": 21509.61,
       "position": null,
       "trades": 0
     },
     "SLV | TREND_LONG": {
-      "cash": 22430.24,
+      "cash": 21509.62,
       "position": null,
       "trades": 0
     },
@@ -164,12 +173,12 @@
       "trades": 1
     },
     "BTC/USD | TREND_LONG": {
-      "cash": 22430.24,
+      "cash": 21509.62,
       "position": null,
       "trades": 0
     },
     "ETH/USD | TREND_LONG": {
-      "cash": 22430.24,
+      "cash": 21509.62,
       "position": null,
       "trades": 0
     }
