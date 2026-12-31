@@ -1,7 +1,7 @@
 {
   "engine_version": "quant_v8_etf_live",
   "startkapital": 100000.0,
-  "cash_pool": 83095.08,
+  "cash_pool": 75387.96,
   "peak_equity": 100000.0,
   "kill_switch": false,
   "letzter_check_us": "2026-12-31",
@@ -15,17 +15,8 @@
     },
     "SPY | TREND_LONG": {
       "cash": 0.0,
-      "position": {
-        "entry_time": "2026-12-28 15:35:43 MEZ",
-        "entry_price": 736.2,
-        "units": 9.0,
-        "investiert_usd": 6625.76,
-        "trailing_sl": 699.62,
-        "cat_stop": 699.62,
-        "tage_gehalten": 3,
-        "teilgewinn_genommen": false
-      },
-      "trades": 0
+      "position": null,
+      "trades": 1
     },
     "QQQ | RSI2_LONG": {
       "cash": 0.0,
@@ -99,7 +90,16 @@
     },
     "XLY | RSI2_LONG": {
       "cash": 0.0,
-      "position": null,
+      "position": {
+        "entry_time": "2026-12-31 15:35:44 MEZ",
+        "entry_price": 117.04,
+        "units": 61.0,
+        "investiert_usd": 7139.38,
+        "trailing_sl": 111.19,
+        "cat_stop": 111.19,
+        "tage_gehalten": 0,
+        "teilgewinn_genommen": false
+      },
       "trades": 0
     },
     "XLY | TREND_LONG": {
@@ -109,7 +109,16 @@
     },
     "XLP | RSI2_LONG": {
       "cash": 0.0,
-      "position": null,
+      "position": {
+        "entry_time": "2026-12-31 15:35:44 MEZ",
+        "entry_price": 87.89,
+        "units": 81.0,
+        "investiert_usd": 7119.09,
+        "trailing_sl": 83.5,
+        "cat_stop": 83.5,
+        "tage_gehalten": 0,
+        "teilgewinn_genommen": false
+      },
       "trades": 1
     },
     "XLP | TREND_LONG": {
@@ -158,12 +167,12 @@
       "trades": 0
     },
     "GLD | TREND_LONG": {
-      "cash": 20773.77,
+      "cash": 18846.99,
       "position": null,
       "trades": 0
     },
     "SLV | TREND_LONG": {
-      "cash": 20773.77,
+      "cash": 18846.99,
       "position": null,
       "trades": 0
     },
@@ -173,12 +182,12 @@
       "trades": 1
     },
     "BTC/USD | TREND_LONG": {
-      "cash": 20773.77,
+      "cash": 18846.99,
       "position": null,
       "trades": 0
     },
     "ETH/USD | TREND_LONG": {
-      "cash": 20773.77,
+      "cash": 18846.99,
       "position": null,
       "trades": 0
     }
